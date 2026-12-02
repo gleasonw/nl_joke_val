@@ -37,31 +37,60 @@ type ClipCountsOutput struct {
 // when discovering high rolling sum, we want to eliminate building values
 // eg, row@6:45:40: 105, row@6:45:50: 120, row@6:46:00: 110, we only want the max row to avoid overlapping
 // the solution is to filter rows within the likelyBitLength window
-const likelyBitLength = "1 minutes"
+const likelyBitLength = time.Minute
+
+// emote_counts gets one row per emote every 10 seconds, so a kept peak can
+// suppress at most ~13 rows (±1 minute). Fetching this many candidates per
+// wanted peak guarantees enough survive suppression; the margin covers rows
+// that land closer together when inserts are delayed.
+const candidatesPerPeak = 15
+
+type rollingPeak struct {
+	CreatedAt  time.Time
+	RollingSum int
+}
+
+// suppressNearbyPeaks is greedy non-maximum suppression. candidates must be
+// sorted best-first. A candidate is dropped only when it is within window of a
+// peak that was kept; peaks that were themselves dropped never suppress others.
+func suppressNearbyPeaks(candidates []rollingPeak, window time.Duration, limit int) []rollingPeak {
+	kept := make([]rollingPeak, 0, limit)
+	for _, candidate := range candidates {
+		if len(kept) >= limit {
+			break
+		}
+		overlaps := false
+		for _, peak := range kept {
+			distance := candidate.CreatedAt.Sub(peak.CreatedAt)
+			if distance < 0 {
+				distance = -distance
+			}
+			if distance <= window {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			kept = append(kept, candidate)
+		}
+	}
+	return kept
+}
 
 func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutput, error) {
 	fmt.Println("fetching clips for input", p)
 
-	var query string
-
-	// we want just the x top comedic segments, but some segments have many clips in the top rankings
-	// so we limit to a reasonable value.
-	limitMap := map[string]int{
-		"25 seconds": 100,
-		"1 minute":   300,
-		"5 minutes":  1500,
-		"15 minutes": 4500,
-		"1 hour":     18000,
-		"1 day":      432000,
+	if p.Limit <= 0 {
+		return &ClipCountsOutput{Body: []Clip{}}, nil
 	}
 
 	rollingSumQuery := fmt.Sprintf(`
-	SELECT created_at, SUM(count) OVER (                                                   
-		ORDER BY created_at                                                                    
+	SELECT created_at, SUM(count) OVER (
+		ORDER BY created_at
 		RANGE BETWEEN INTERVAL '%s' PRECEDING AND CURRENT ROW
 	) AS rolling_sum
 	FROM emote_counts
-	WHERE emote_id = $2
+	WHERE emote_id = $1
 	`, p.Grouping)
 
 	if !p.From.IsZero() {
@@ -74,54 +103,62 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 			p.From.Add(time.Hour*24).Format("2006-01-02 15:04:05"))
 	} else if p.Span != "" && p.Span != AllTime {
 		rollingSumQuery = fmt.Sprintf(`
-			%s 
+			%s
 			AND created_at >= (
 				SELECT MAX(created_at) - INTERVAL '%s'
 				FROM emote_counts
 			)`, rollingSumQuery, p.Span)
-
 	}
 
-	rollingSumQuery = fmt.Sprintf("%s ORDER BY rolling_sum %s LIMIT %d", rollingSumQuery, p.Order, limitMap[p.Grouping])
+	rollingSumQuery = fmt.Sprintf("%s ORDER BY rolling_sum %s, created_at DESC LIMIT $2", rollingSumQuery, p.Order)
 
-	query = fmt.Sprintf(`
-	WITH RollingSums AS (%s),
-	RankedIntervals AS (
-		SELECT created_at, rolling_sum, ROW_NUMBER() 
-		OVER (
-			ORDER BY rolling_sum %s, created_at DESC
-		) AS rn
-		FROM RollingSums
-	),
-	FilteredIntervals AS (
-		SELECT r1.created_at AS max_created_at, r1.rolling_sum
-		FROM RankedIntervals r1
-		WHERE NOT EXISTS (
-			SELECT 1
-		    	FROM RankedIntervals r2
-		    	WHERE r2.rn < r1.rn
-		      	AND r2.created_at >= r1.created_at - INTERVAL '%s'
-		      	AND r2.created_at <= r1.created_at + INTERVAL '%s'
-		)
-		LIMIT $1
-	)
-	SELECT fi.rolling_sum as count, ec.created_at AS time, ec.clip_id
-	FROM FilteredIntervals fi
+	var peaks []rollingPeak
+	candidateLimit := p.Limit * candidatesPerPeak
+	for {
+		var candidates []rollingPeak
+		err := db.Raw(rollingSumQuery, p.EmoteID, candidateLimit).Scan(&candidates).Error
+		if err != nil {
+			fmt.Println(err)
+			return &ClipCountsOutput{}, err
+		}
+		peaks = suppressNearbyPeaks(candidates, likelyBitLength, p.Limit)
+		// rows arriving in bursts can pack more than the expected number into a
+		// minute; widen the search until we have enough peaks or run out of rows.
+		if len(peaks) >= p.Limit || len(candidates) < candidateLimit {
+			break
+		}
+		candidateLimit *= 4
+	}
+
+	if len(peaks) == 0 {
+		return &ClipCountsOutput{Body: []Clip{}}, nil
+	}
+
+	peakTimes := make([]time.Time, len(peaks))
+	peakSums := make([]int64, len(peaks))
+	for i, peak := range peaks {
+		peakTimes[i] = peak.CreatedAt
+		peakSums[i] = int64(peak.RollingSum)
+	}
+
+	// for each peak, pick the clip from the busiest row in the rolling window
+	// that ends at the peak, preferring rows that actually have a clip.
+	clipQuery := fmt.Sprintf(`
+	SELECT peaks.rolling_sum AS count, ec.created_at AS time, ec.clip_id
+	FROM unnest($1::timestamptz[], $2::bigint[]) WITH ORDINALITY AS peaks(max_created_at, rolling_sum, rank)
 	CROSS JOIN LATERAL (
-		SELECT 
-		    ec.created_at, 
-		    ec.clip_id, 
-		    ec.count
+		SELECT ec.created_at, ec.clip_id
 		FROM emote_counts ec
-		WHERE ec.created_at BETWEEN fi.max_created_at - INTERVAL '25 seconds' AND fi.max_created_at + INTERVAL '1 second'
-		AND ec.emote_id = $2
+		WHERE ec.created_at BETWEEN peaks.max_created_at - INTERVAL '25 seconds' AND peaks.max_created_at + INTERVAL '1 second'
+		AND ec.emote_id = $3
 		ORDER BY (ec.clip_id = 'no_clip'), ec.count %s
 		LIMIT 1
-	) ec;
-	`, rollingSumQuery, p.Order, likelyBitLength, likelyBitLength, p.Order)
+	) ec
+	ORDER BY peaks.rank
+	`, p.Order)
 
 	var clips []Clip
-	err := db.Raw(query, p.Limit, p.EmoteID).Scan(&clips).Error
+	err := db.Raw(clipQuery, peakTimes, peakSums, p.EmoteID).Scan(&clips).Error
 	if err != nil {
 		fmt.Println(err)
 		return &ClipCountsOutput{}, err
