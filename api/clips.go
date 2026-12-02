@@ -115,7 +115,7 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 		FROM emote_counts ec
 		WHERE ec.created_at BETWEEN fi.max_created_at - INTERVAL '25 seconds' AND fi.max_created_at + INTERVAL '1 second'
 		AND ec.emote_id = $2
-		ORDER BY ec.count %s
+		ORDER BY (ec.clip_id = 'no_clip'), ec.count %s
 		LIMIT 1
 	) ec;
 	`, rollingSumQuery, p.Order, likelyBitLength, likelyBitLength, p.Order)
@@ -150,6 +150,7 @@ func selectNearestClip(p NearestClipInput, db *gorm.DB) (*NearestClipOutput, err
 		From("emote_counts").
 		Where(sq.GtOrEq{"created_at": p.Time.Add(8 * time.Second)}).
 		Where(sq.LtOrEq{"created_at": p.Time.Add(23 * time.Second)}).
+		Where(sq.NotEq{"clip_id": noClipSentinel}).
 		Limit(1).
 		ToSql()
 
@@ -247,6 +248,11 @@ func topClipsToEmoteWithClips(topClips []TopClip, emoteIdToSpanSum map[int]Emote
 	for _, emote := range emoteWithClipsMap {
 		emoteWithClips = append(emoteWithClips, *emote)
 	}
+
+	// map iteration order is random; keep the most used emotes first
+	slices.SortFunc(emoteWithClips, func(a, b EmoteWithClips) int {
+		return b.Sum - a.Sum
+	})
 
 	return emoteWithClips
 }
@@ -526,7 +532,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 	// this should be more efficient than recomputing the entire rankings every time Nl logs off.
 	dailyResults, err := topClips("9 hours", emotesToRefresh, db)
 	if err != nil {
-		return fmt.Errorf("error fetching daily clips", err)
+		return fmt.Errorf("error fetching daily clips: %w", err)
 	}
 	emoteSpanToClips := make(map[string][]Clip)
 	for result := range dailyResults {
@@ -543,12 +549,12 @@ func refreshTopClipsCache(db *gorm.DB) error {
 
 		storedTopForSpan, err := storedTopClips(span, emoteIds, db)
 		if err != nil {
-			return fmt.Errorf("error fetching stored top clips", err)
+			return fmt.Errorf("error fetching stored top clips: %w", err)
 		}
 
 		duration, err := timeStringToDuration(span)
 		if err != nil {
-			return fmt.Errorf("error converting time span to duration", err)
+			return fmt.Errorf("error converting time span to duration: %w", err)
 		}
 		lowerTimeLimit := time.Now().Add(-duration)
 		fmt.Println("time limt: ", lowerTimeLimit)
@@ -587,7 +593,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 		splitText := strings.Split(emoteSpan, "-")
 		emoteID, err := strconv.Atoi(splitText[0])
 		if err != nil {
-			return fmt.Errorf("error converting emote id to int", err)
+			return fmt.Errorf("error converting emote id to int: %w", err)
 		}
 		span := splitText[1]
 		limitForSpan := allTimeLimitForSpan(TimeRange(span))
@@ -622,7 +628,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("error refreshing top clips", err)
+		return fmt.Errorf("error refreshing top clips: %w", err)
 	}
 	return nil
 }

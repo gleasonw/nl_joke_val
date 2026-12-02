@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -265,17 +265,9 @@ func main() {
 				Where(squirrel.Lt{"created_at": input.From})
 		}
 
-		var date time.Time
-
 		queryString, args, _ := query.ToSql()
 
-		err := db.Raw(queryString, args...).Scan(&date).Error
-
-		if err != nil {
-			return nil, err
-		}
-
-		return &struct{ Body time.Time }{Body: date}, nil
+		return scanStreamDate(db, queryString, args)
 
 	})
 
@@ -290,17 +282,9 @@ func main() {
 			From("emote_counts").
 			Where(squirrel.Gt{"created_at": input.From.Add(time.Hour * 24)})
 
-		var date time.Time
-
 		queryString, args, _ := query.ToSql()
 
-		err := db.Raw(queryString, args...).Scan(&date).Error
-
-		if err != nil {
-			return nil, err
-		}
-
-		return &struct{ Body time.Time }{Body: date}, nil
+		return scanStreamDate(db, queryString, args)
 	})
 
 	type EmoteOutput struct {
@@ -333,6 +317,20 @@ func main() {
 	if listenError != nil {
 		fmt.Println(listenError)
 	}
+}
+
+func scanStreamDate(db *gorm.DB, queryString string, args []interface{}) (*struct{ Body time.Time }, error) {
+	var date sql.NullTime
+
+	if err := db.Raw(queryString, args...).Row().Scan(&date); err != nil {
+		return nil, err
+	}
+
+	if !date.Valid {
+		return nil, huma.Error404NotFound("no stream found")
+	}
+
+	return &struct{ Body time.Time }{Body: date.Time}, nil
 }
 
 func getChatCountEmotes() (map[string]bool, []string) {
@@ -383,49 +381,66 @@ func (t *TokenManager) RefreshToken(db *gorm.DB) error {
 	return nil
 }
 
+const nlBroadcasterID = "14371185"
+
+// connectToTwitchChat keeps a read-only chat connection alive forever,
+// reconnecting with backoff. Counted batches are handed to a single persister
+// goroutine so token refreshes and live-status changes never race.
 func connectToTwitchChat(tokenManager *TokenManager, db *gorm.DB, liveStatus *LiveStatus) {
-	env := GetConfig()
+	batches := make(chan []EmoteCount, 32)
+	go persistBatches(db, batches, tokenManager, liveStatus)
+
+	const minBackoff = 5 * time.Second
+	const maxBackoff = 5 * time.Minute
+	backoff := minBackoff
 
 	for {
-		ctx, cancel := context.WithCancel(context.Background())
+		started := time.Now()
+		err := runChatSession(db, batches)
+		fmt.Println("Twitch chat session ended:", err)
 
-		conn, _, err := websocket.DefaultDialer.Dial("wss://irc-ws.chat.twitch.tv:443", nil)
-		if err != nil {
-			fmt.Println("Error connecting to Twitch IRC:", err)
-			cancel()
-			return
+		if time.Since(started) > 2*time.Minute {
+			backoff = minBackoff
 		}
 
-		defer conn.Close()
+		fmt.Println("Reconnecting to Twitch chat in", backoff)
+		time.Sleep(backoff)
 
-		conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("PASS oauth:%s", tokenManager.AccessToken)))
-		conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("NICK %s", env.Nickname)))
-		conn.WriteMessage(websocket.TextMessage, []byte("JOIN #northernlion"))
-
-		incomingMessages := make(chan Message)
-
-		go readChatMessages(conn, incomingMessages, cancel)
-
-		initEmotesToTrack, err := getTrackingEmotes(db)
-
-		if err != nil {
-			fmt.Println("Error getting initial emotes:", err)
-			return
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
 		}
-
-		latestEmotes := make(chan map[int]Emote)
-
-		go syncTrackingEmotes(db, latestEmotes, ctx)
-
-		go countEmotes(ctx, incomingMessages, db, initEmotesToTrack, tokenManager, liveStatus, latestEmotes)
-
-		<-ctx.Done()
-		cancel()
-
-		time.Sleep(5 * time.Second)
-		fmt.Println("Reconnecting to Twitch chat")
-
 	}
+}
+
+func runChatSession(db *gorm.DB, batches chan<- []EmoteCount) error {
+	initEmotesToTrack, err := getTrackingEmotes(db)
+	if err != nil {
+		return fmt.Errorf("getting initial emotes: %w", err)
+	}
+
+	conn, _, err := websocket.DefaultDialer.Dial("wss://irc-ws.chat.twitch.tv:443", nil)
+	if err != nil {
+		return fmt.Errorf("connecting to Twitch IRC: %w", err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// we only read chat, so an anonymous login is enough and never expires
+	conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("NICK justinfan%d", 10000+rand.Intn(80000))))
+	conn.WriteMessage(websocket.TextMessage, []byte("JOIN #northernlion"))
+
+	incomingMessages := make(chan Message)
+	go readChatMessages(ctx, conn, incomingMessages, cancel)
+
+	latestEmotes := make(chan map[int]Emote)
+	go syncTrackingEmotes(db, latestEmotes, ctx)
+
+	countEmotes(ctx, incomingMessages, initEmotesToTrack, latestEmotes, batches)
+
+	return ctx.Err()
 }
 
 func getTrackingEmotes(db *gorm.DB) (map[int]Emote, error) {
@@ -464,7 +479,6 @@ func syncTrackingEmotes(db *gorm.DB, trackingEmotesOut chan<- map[int]Emote, ctx
 	for {
 		select {
 		case <-ctx.Done():
-			close(trackingEmotesOut)
 			return
 		case <-refreshTimer.C:
 			bttvEmotes, err := fetchNlEmotesFromBTTV()
@@ -522,41 +536,58 @@ func syncTrackingEmotes(db *gorm.DB, trackingEmotesOut chan<- map[int]Emote, ctx
 				continue
 			}
 
-			trackingEmotesOut <- updatedEmotes
+			select {
+			case trackingEmotesOut <- updatedEmotes:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 
 }
 
-func readChatMessages(conn *websocket.Conn, incomingMessages chan Message, cancel context.CancelFunc) {
+// Twitch sends a PING roughly every 5 minutes; if we hear nothing for longer
+// than this the connection is dead and we should reconnect instead of hanging.
+const chatReadTimeout = 7 * time.Minute
+
+func readChatMessages(ctx context.Context, conn *websocket.Conn, incomingMessages chan<- Message, cancel context.CancelFunc) {
+	defer cancel()
+
 	for {
+		conn.SetReadDeadline(time.Now().Add(chatReadTimeout))
 		messageType, messageData, err := conn.ReadMessage()
+
+		if err != nil {
+			fmt.Println("Error reading message:", err)
+			return
+		}
+
 		text := string(messageData)
 
-		if strings.Contains(text, "PING") {
+		if strings.HasPrefix(text, "PING") {
 			conn.WriteMessage(websocket.TextMessage, []byte("PONG :tmi.twitch.tv"))
 			continue
 		}
 
-		if err != nil {
-			fmt.Println(text)
-			fmt.Println("Error reading message:", err)
-			cancel()
+		if strings.HasPrefix(text, ":tmi.twitch.tv RECONNECT") {
+			fmt.Println("Twitch asked us to reconnect")
 			return
 		}
 
-		incomingMessages <- Message{Type: messageType, Data: messageData}
+		select {
+		case incomingMessages <- Message{Type: messageType, Data: messageData}:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
 func countEmotes(
 	ctx context.Context,
-	message chan Message,
-	db *gorm.DB,
+	message <-chan Message,
 	trackingEmotes map[int]Emote,
-	tokenManager *TokenManager,
-	liveStatus *LiveStatus,
 	emoteUpdates <-chan map[int]Emote,
+	batches chan<- []EmoteCount,
 ) {
 	env := GetConfig()
 	postInterval := time.NewTicker(10 * time.Second)
@@ -576,67 +607,40 @@ func countEmotes(
 	for {
 		select {
 		case msg := <-message:
-			message := string(msg.Data)
-			messageText := splitAndGetLast(message, "#northernlion")
-
-			for _, emote := range trackingEmotes {
-				if emote.Code == "two" {
-					continue
-				}
-				if strings.Contains(messageText, emote.Code) {
-					if env.Debug {
-						fmt.Println("found emote", emote.Code)
-					}
-					counter[int(emote.ID)] += 1
-				}
-			}
-
-			twoEmoteId := -1
-
-			for _, emote := range trackingEmotes {
-				if emote.Code == "two" {
-					twoEmoteId = int(emote.ID)
-					break
-				}
-			}
-
-			if twoEmoteId == -1 {
-				panic("two code not found in trackingEmotes. Need to make this more generic at some point.")
-			}
-
-			_, ok := counter[twoEmoteId]
-
-			if !ok {
-				panic("two code not found in counter; it should have been initialized. ")
-			}
-
-			if contains_plus := strings.Contains(messageText, "+"); contains_plus {
-				counter[twoEmoteId] += parseVal(splitAndGetLast(messageText, "+"))
-			} else if contains_minus := strings.Contains(messageText, "-"); contains_minus {
-				counter[twoEmoteId] -= parseVal(splitAndGetLast(messageText, "-"))
+			for _, messageText := range chatMessageTexts(string(msg.Data)) {
+				countChatMessage(messageText, trackingEmotes, counter, env.Debug)
 			}
 
 		case <-postInterval.C:
 			counts := make([]EmoteCount, 0, len(counter))
 
 			for emoteId, count := range counter {
-				emote := trackingEmotes[emoteId]
+				emote, ok := trackingEmotes[emoteId]
+				if !ok {
+					continue
+				}
 				counts = append(counts, EmoteCount{
-					Count: int(count),
-					Emote: emote,
+					Count:   int(count),
+					EmoteID: int(emote.ID),
 				})
 			}
 
 			resetCounter()
 
-			go persistCountsIfLive(db, counts, tokenManager, liveStatus)
+			select {
+			case batches <- counts:
+			default:
+				fmt.Println("persister is backed up, dropping a batch of counts")
+			}
 
 		case refreshedEmotes := <-emoteUpdates:
 			for _, emote := range refreshedEmotes {
 				if _, ok := trackingEmotes[int(emote.ID)]; !ok {
 					fmt.Println("new emote", emote.Code)
 				}
-
+				if _, ok := counter[int(emote.ID)]; !ok {
+					counter[int(emote.ID)] = 0
+				}
 			}
 			trackingEmotes = refreshedEmotes
 
@@ -646,76 +650,199 @@ func countEmotes(
 	}
 }
 
+func persistBatches(db *gorm.DB, batches <-chan []EmoteCount, tokenManager *TokenManager, liveStatus *LiveStatus) {
+	for counts := range batches {
+		persistCountsIfLive(db, counts, tokenManager, liveStatus)
+	}
+}
+
+// lastClipError avoids logging the same clip failure every 10 seconds.
+var lastClipError string
+
 func persistCountsIfLive(
 	db *gorm.DB,
 	counts []EmoteCount,
 	tokenManager *TokenManager,
 	liveStatus *LiveStatus,
-	retries ...int) {
-
+) {
 	env := GetConfig()
 
-	if env.Debug {
-		for _, row := range counts {
-			if row.Count != 0 {
-				fmt.Println("inserting", row.Emote.Code, row.Count)
-			}
-		}
+	live, err := withTokenRefresh(db, tokenManager, func() (bool, error) {
+		return isStreamLive(tokenManager.AccessToken)
+	})
+
+	if err != nil {
+		// can't tell, so trust whatever we knew last
+		fmt.Println("Error checking if stream is live:", err)
+		live = liveStatus.IsLive
 	}
+
+	liveStatus.setLiveStatus(live, db)
+
+	if !live {
+		return
+	}
+
+	clipID := noClipSentinel
 
 	clipResult := makeClip(tokenManager.AccessToken)
-
-	if clipResult.clipID != "" {
-
-		liveStatus.setLiveStatus(true, db)
-		countsWithClipIDs := make([]EmoteCount, 0, len(counts))
-
-		for _, count := range counts {
-			countsWithClipIDs = append(
-				countsWithClipIDs,
-				EmoteCount{
-					Count:  count.Count,
-					Emote:  count.Emote,
-					ClipID: clipResult.clipID,
-				})
+	if clipResult.error == "unauthorized" {
+		if err := tokenManager.RefreshToken(db); err == nil {
+			clipResult = makeClip(tokenManager.AccessToken)
 		}
-
-		err := db.Create(&FetchedClip{ClipID: clipResult.clipID}).Error
-
-		if err != nil {
-			fmt.Println("Error creating clip: ", clipResult.error)
-			liveStatus.setLiveStatus(false, db)
-		}
-
-		err = db.Create(&countsWithClipIDs).Error
-
-		if err != nil {
-			fmt.Println("Error inserting into db:", err)
-		}
-
-		if env.Debug {
-			fmt.Println("successfully inserted clip")
-		}
-
-	} else if clipResult.error == "unauthorized" {
-		fmt.Println("Unauthorized, refreshing token")
-
-		tokenManager.RefreshToken(db)
-
-		if len(retries) == 0 {
-			persistCountsIfLive(db, counts, tokenManager, liveStatus, 1)
-		}
-	} else {
-		fmt.Println("Error creating clip: ", clipResult.error)
-		liveStatus.setLiveStatus(false, db)
 	}
 
+	if clipResult.clipID != "" {
+		if err := db.Create(&FetchedClip{ClipID: clipResult.clipID}).Error; err != nil {
+			fmt.Println("Error saving clip:", err)
+		} else {
+			clipID = clipResult.clipID
+		}
+		lastClipError = ""
+	} else if clipResult.error != lastClipError {
+		// counts are still saved; the clip is a nice-to-have
+		fmt.Println("Error creating clip (saving counts without one):", clipResult.error)
+		lastClipError = clipResult.error
+	}
+
+	now := time.Now()
+	for i := range counts {
+		counts[i].ClipID = clipID
+		counts[i].CreatedAt = now
+	}
+
+	if err := db.Create(&counts).Error; err != nil {
+		fmt.Println("Error inserting into db:", err)
+		return
+	}
+
+	if env.Debug {
+		fmt.Println("successfully inserted counts with clip", clipID)
+	}
+}
+
+// withTokenRefresh runs a Twitch call, refreshing the access token and retrying
+// once if Twitch says we're unauthorized.
+func withTokenRefresh[T any](db *gorm.DB, tokenManager *TokenManager, call func() (T, error)) (T, error) {
+	result, err := call()
+	if err != errUnauthorized {
+		return result, err
+	}
+
+	fmt.Println("Unauthorized, refreshing token")
+	if refreshErr := tokenManager.RefreshToken(db); refreshErr != nil {
+		return result, refreshErr
+	}
+
+	return call()
+}
+
+var errUnauthorized = fmt.Errorf("unauthorized")
+
+func isStreamLive(authToken string) (bool, error) {
+	env := GetConfig()
+
+	req, err := http.NewRequest("GET", "https://api.twitch.tv/helix/streams?user_id="+nlBroadcasterID, nil)
+	if err != nil {
+		return false, err
+	}
+
+	req.Header.Set("Client-Id", env.ClientId)
+	req.Header.Set("Authorization", "Bearer "+splitAndGetLast(authToken, ":"))
+
+	resp, err := twitchHTTPClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, errUnauthorized
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("get streams returned %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+
+	var streams struct {
+		Data []struct {
+			Type string `json:"type"`
+		} `json:"data"`
+	}
+
+	if err := json.Unmarshal(body, &streams); err != nil {
+		return false, err
+	}
+
+	for _, stream := range streams.Data {
+		if stream.Type == "live" {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+var twitchHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }
 
 func splitAndGetLast(text string, splitter string) string {
 	split_text := strings.Split(text, splitter)
 	last := len(split_text) - 1
 	return split_text[last]
+}
+
+// Twitch often packs several IRC lines into one websocket frame, so pull out
+// the text of every chat message rather than just the last one.
+func chatMessageTexts(frame string) []string {
+	const marker = " PRIVMSG #northernlion :"
+	texts := []string{}
+
+	for _, line := range strings.Split(frame, "\r\n") {
+		if idx := strings.Index(line, marker); idx != -1 {
+			texts = append(texts, line[idx+len(marker):])
+		}
+	}
+
+	return texts
+}
+
+func countChatMessage(messageText string, trackingEmotes map[int]Emote, counter map[int]float64, debug bool) {
+	twoEmoteId := -1
+
+	for _, emote := range trackingEmotes {
+		if emote.Code == "two" {
+			twoEmoteId = int(emote.ID)
+			continue
+		}
+		if strings.Contains(messageText, emote.Code) {
+			if debug {
+				fmt.Println("found emote", emote.Code)
+			}
+			counter[int(emote.ID)] += 1
+		}
+	}
+
+	if twoEmoteId == -1 {
+		return
+	}
+
+	if strings.Contains(messageText, "+") {
+		counter[twoEmoteId] += parseVal(splitAndGetLast(messageText, "+"))
+	} else if strings.Contains(messageText, "-") {
+		counter[twoEmoteId] -= parseVal(splitAndGetLast(messageText, "-"))
+	}
 }
 
 func parseVal(text string) float64 {
@@ -751,47 +878,38 @@ type TwitchClip struct {
 
 func makeClip(authToken string) CreateClipResponse {
 	env := GetConfig()
-	requestBody := map[string]string{
-		"broadcaster_id": "14371185",
-		"has_delay":      "false",
-		"duration":       "90",
-	}
 
-	requestBodyBytes, err := json.Marshal(requestBody)
-	if err != nil {
-		return CreateClipResponse{error: "Error marshaling JSON"}
-	}
+	// Twitch documents these as query params. Don't send a duration: Twitch
+	// rejects anything over 60s, and our old "90" broke clipping in Dec 2025.
+	params := url.Values{}
+	params.Set("broadcaster_id", nlBroadcasterID)
+	params.Set("has_delay", "false")
 
-	req, err := http.NewRequest("POST", "https://api.twitch.tv/helix/clips", bytes.NewBuffer(requestBodyBytes))
+	req, err := http.NewRequest("POST", "https://api.twitch.tv/helix/clips?"+params.Encode(), nil)
 	if err != nil {
 		return CreateClipResponse{error: "error creating request"}
 	}
 
-	auth := splitAndGetLast(authToken, ":")
-	bearer := fmt.Sprintf("Bearer %s", auth)
-
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Client-Id", env.ClientId)
-	req.Header.Set("Authorization", bearer)
+	req.Header.Set("Authorization", "Bearer "+splitAndGetLast(authToken, ":"))
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := twitchHTTPClient.Do(req)
 	if err != nil {
-		return CreateClipResponse{error: "error making request"}
+		return CreateClipResponse{error: fmt.Sprintf("error making request: %v", err)}
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 401 {
+	if resp.StatusCode == http.StatusUnauthorized {
 		return CreateClipResponse{error: "unauthorized"}
-	}
-
-	if resp.StatusCode == 404 {
-		return CreateClipResponse{error: "not found"}
 	}
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return CreateClipResponse{error: "error reading response body"}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CreateClipResponse{error: fmt.Sprintf("create clip returned %d: %s", resp.StatusCode, truncate(string(responseBody), 300))}
 	}
 
 	var responseObject ClipResponse
@@ -804,8 +922,7 @@ func makeClip(authToken string) CreateClipResponse {
 		return CreateClipResponse{clipID: responseObject.Data[0].Id}
 	}
 
-	return CreateClipResponse{error: "no clip found"}
-
+	return CreateClipResponse{error: fmt.Sprintf("no clip in response: %s", truncate(string(responseBody), 300))}
 }
 
 func getTwitchWithAuthCode(db *gorm.DB) (TwitchResponse, error) {
