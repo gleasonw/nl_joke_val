@@ -20,7 +20,9 @@ package main
 // Expect some "circular foreign-key" warnings from pg_dump on the Timescale
 // catalog; they are harmless.
 //
-// Configuration (env):
+// Configuration (env). In production these point at the Railway bucket
+// "db-backups" via reference variables (${{db-backups.BUCKET}} etc.), with
+// AWS_REGION=auto:
 //
 //	AWS_S3_BUCKET              bucket to write to (backups are skipped if unset)
 //	AWS_ACCESS_KEY_ID          credentials (standard AWS SDK chain)
