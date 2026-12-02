@@ -189,8 +189,9 @@ function ClipScore({ clip }: { clip: TopClip }) {
   }
   return (
     <span className="flex flex-col" title={clipScoreExplanation}>
-      <span className="font-semibold">{score}</span>
-      <span className="text-xs text-gray-500">{clip.Count} reactions</span>
+      <span className="text-lg font-semibold leading-tight">{score}</span>
+      <span className="text-xs text-gray-500">normal chat</span>
+      <span className="text-xs text-gray-400">{clip.Count} reactions</span>
     </span>
   );
 }

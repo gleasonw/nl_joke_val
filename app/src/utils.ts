@@ -81,5 +81,5 @@ export function formatClipScore(score: number | undefined): string | null {
   if (!score) {
     return null;
   }
-  return `${score >= 10 ? score.toFixed(0) : score.toFixed(1)}× normal chat`;
+  return `${score >= 10 ? score.toFixed(0) : score.toFixed(1)}×`;
 }

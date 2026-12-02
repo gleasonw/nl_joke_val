@@ -40,7 +40,9 @@ export function TopClip({ clipParams, title }: TopClipProps) {
       <div className="flex items-center">
         {title ? title : null}
         <span className="pl-4 text-opacity-90" title={clipScoreExplanation}>
-          {score ? <span className="font-semibold">{score}</span> : null}
+          {score ? (
+            <span className="font-semibold">{score} normal chat</span>
+          ) : null}
           <span className={score ? "pl-2 text-sm text-gray-500" : ""}>
             ({currentClip?.count} in {clipParams?.grouping})
           </span>
