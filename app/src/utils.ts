@@ -72,3 +72,14 @@ export const { GET } = createClient<paths>({
     array: { style: "form", explode: false },
   },
 });
+
+export const clipScoreExplanation =
+  "How hard chat reacted: this emote's rate during the moment compared with a normal 10 seconds of emote use that stream. Higher is funnier, and it's comparable across small and big streams.";
+
+// scores are a multiple of normal chat activity; 0 means not scored yet
+export function formatClipScore(score: number | undefined): string | null {
+  if (!score) {
+    return null;
+  }
+  return `${score >= 10 ? score.toFixed(0) : score.toFixed(1)}×`;
+}

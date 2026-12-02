@@ -5,6 +5,7 @@ import { Route } from "@/routes/index.lazy";
 import { ClipParams } from "@/types";
 import { Button } from "@/components/ui/button";
 import { TwitchClip } from "@/components/TwitchClip";
+import { clipScoreExplanation, formatClipScore } from "@/utils";
 
 export interface TopClipProps {
   clipParams: ClipParams;
@@ -22,6 +23,7 @@ export function TopClip({ clipParams, title }: TopClipProps) {
   });
 
   const currentClip = fetchedClips?.at(index);
+  const score = formatClipScore(currentClip?.score);
 
   if (isLoading) {
     return (
@@ -37,8 +39,13 @@ export function TopClip({ clipParams, title }: TopClipProps) {
     <div className="flex flex-col gap-2">
       <div className="flex items-center">
         {title ? title : null}
-        <span className="pl-4 text-opacity-90">
-          ({currentClip?.count} in {clipParams?.grouping})
+        <span className="pl-4 text-opacity-90" title={clipScoreExplanation}>
+          {score ? (
+            <span className="font-semibold">{score} normal chat</span>
+          ) : null}
+          <span className={score ? "pl-2 text-sm text-gray-500" : ""}>
+            ({currentClip?.count} in {clipParams?.grouping})
+          </span>
         </span>
         <Button
           onClick={() => setIndex(index - 1)}

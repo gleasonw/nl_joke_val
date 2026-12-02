@@ -1,6 +1,7 @@
 import { TwitchClip } from "@/components/TwitchClip";
 import { useClipThumbnail, useTopClipHero } from "@/hooks";
 import { EmoteClipResponse, TopClip } from "@/types";
+import { clipScoreExplanation, formatClipScore } from "@/utils";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import clsx from "clsx";
 import Highcharts from "highcharts";
@@ -129,7 +130,9 @@ function AllTimeClips() {
         {heroClips
           ?.slice()
           .sort((a, b) => a.emote_id - b.emote_id)
-          .map((e) => <EmoteClipsDisplay key={e.emote_id} topEmotes={e} />)}
+          .map((e) => (
+            <EmoteClipsDisplay key={e.emote_id} topEmotes={e} />
+          ))}
       </div>
     </div>
   );
@@ -166,7 +169,7 @@ function EmoteClipsDisplay({ topEmotes }: { topEmotes: EmoteClipResponse }) {
             >
               <MaybeFetchThumbnail clip={clip} />
             </span>
-            <span>{clip.Count}</span>
+            <ClipScore clip={clip} />
           </button>
         ))}
       </span>
@@ -176,6 +179,20 @@ function EmoteClipsDisplay({ topEmotes }: { topEmotes: EmoteClipResponse }) {
         )
       ) : null}
     </div>
+  );
+}
+
+function ClipScore({ clip }: { clip: TopClip }) {
+  const score = formatClipScore(clip.Score);
+  if (!score) {
+    return <span>{clip.Count}</span>;
+  }
+  return (
+    <span className="flex flex-col" title={clipScoreExplanation}>
+      <span className="text-lg font-semibold leading-tight">{score}</span>
+      <span className="text-xs text-gray-500">normal chat</span>
+      <span className="text-xs text-gray-400">{clip.Count} reactions</span>
+    </span>
   );
 }
 

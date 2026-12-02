@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 type Clip struct {
 	ClipID    string    `json:"clip_id"`
 	Count     int       `json:"count"`
+	Score     float64   `json:"score"`
 	Time      time.Time `json:"time"`
 	Thumbnail string    `json:"thumbnail"`
 }
@@ -48,6 +50,7 @@ const candidatesPerPeak = 15
 type rollingPeak struct {
 	CreatedAt  time.Time
 	RollingSum int
+	Score      float64
 }
 
 // suppressNearbyPeaks is greedy non-maximum suppression. candidates must be
@@ -85,13 +88,12 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 	}
 
 	rollingSumQuery := fmt.Sprintf(`
-	SELECT created_at, SUM(count) OVER (
-		ORDER BY created_at
-		RANGE BETWEEN INTERVAL '%s' PRECEDING AND CURRENT ROW
-	) AS rolling_sum
+	SELECT created_at,
+		SUM(%[1]s) OVER moment AS rolling_sum,
+		AVG(%[1]s) OVER moment AS rolling_avg
 	FROM emote_counts
 	WHERE emote_id = $1
-	`, p.Grouping)
+	`, emoteValueSQL)
 
 	if !p.From.IsZero() {
 		rollingSumQuery = fmt.Sprintf(`
@@ -110,13 +112,30 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 			)`, rollingSumQuery, p.Span)
 	}
 
-	rollingSumQuery = fmt.Sprintf("%s ORDER BY rolling_sum %s, created_at DESC LIMIT $2", rollingSumQuery, p.Order)
+	rollingSumQuery = fmt.Sprintf(`%s
+	WINDOW moment AS (
+		ORDER BY created_at
+		RANGE BETWEEN INTERVAL '%s' PRECEDING AND CURRENT ROW
+	)`, rollingSumQuery, p.Grouping)
+
+	// rank by the reaction relative to how busy chat was that stream. score is
+	// this emote's average per tick during the moment over the stream's usual
+	// per-tick emote activity, so 3.0 means "3x a normal 10 seconds of chat"
+	// whatever the window size.
+	scoredQuery := fmt.Sprintf(`
+	WITH %s,
+	rolling AS (%s)
+	SELECT rolling.created_at, rolling.rolling_sum, rolling.rolling_avg / stream_level.level AS score
+	FROM rolling
+	JOIN stream_level ON stream_level.day = (rolling.created_at AT TIME ZONE 'UTC')::date
+	ORDER BY score %s, rolling.created_at DESC
+	LIMIT $2`, streamLevelsCTE(), rollingSumQuery, p.Order)
 
 	var peaks []rollingPeak
 	candidateLimit := p.Limit * candidatesPerPeak
 	for {
 		var candidates []rollingPeak
-		err := db.Raw(rollingSumQuery, p.EmoteID, candidateLimit).Scan(&candidates).Error
+		err := db.Raw(scoredQuery, p.EmoteID, candidateLimit).Scan(&candidates).Error
 		if err != nil {
 			fmt.Println(err)
 			return &ClipCountsOutput{}, err
@@ -136,29 +155,31 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 
 	peakTimes := make([]time.Time, len(peaks))
 	peakSums := make([]int64, len(peaks))
+	peakScores := make([]float64, len(peaks))
 	for i, peak := range peaks {
 		peakTimes[i] = peak.CreatedAt
 		peakSums[i] = int64(peak.RollingSum)
+		peakScores[i] = peak.Score
 	}
 
 	// for each peak, pick the clip from the busiest row in the rolling window
 	// that ends at the peak, preferring rows that actually have a clip.
 	clipQuery := fmt.Sprintf(`
-	SELECT peaks.rolling_sum AS count, ec.created_at AS time, ec.clip_id
-	FROM unnest($1::timestamptz[], $2::bigint[]) WITH ORDINALITY AS peaks(max_created_at, rolling_sum, rank)
+	SELECT peaks.rolling_sum AS count, peaks.score, ec.created_at AS time, ec.clip_id
+	FROM unnest($1::timestamptz[], $2::bigint[], $4::float8[]) WITH ORDINALITY AS peaks(max_created_at, rolling_sum, score, rank)
 	CROSS JOIN LATERAL (
 		SELECT ec.created_at, ec.clip_id
 		FROM emote_counts ec
 		WHERE ec.created_at BETWEEN peaks.max_created_at - INTERVAL '25 seconds' AND peaks.max_created_at + INTERVAL '1 second'
 		AND ec.emote_id = $3
-		ORDER BY (ec.clip_id = 'no_clip'), ec.count %s
+		ORDER BY (ec.clip_id = 'no_clip'), %s %s
 		LIMIT 1
 	) ec
 	ORDER BY peaks.rank
-	`, p.Order)
+	`, emoteValueSQL, p.Order)
 
 	var clips []Clip
-	err := db.Raw(clipQuery, peakTimes, peakSums, p.EmoteID).Scan(&clips).Error
+	err := db.Raw(clipQuery, peakTimes, peakSums, p.EmoteID, peakScores).Scan(&clips).Error
 	if err != nil {
 		fmt.Println(err)
 		return &ClipCountsOutput{}, err
@@ -365,6 +386,7 @@ func initializeTopClipsStore(timeSpan TimeRange, emotes []Emote, db *gorm.DB) er
 				ClipID:  clip.ClipID,
 				EmoteID: res.emoteID,
 				Count:   clip.Count,
+				Score:   clip.Score,
 				Span:    timeSpan,
 				Rank:    index + 1,
 			})
@@ -509,6 +531,10 @@ func initializeTopClips(db *gorm.DB) error {
 		emotesToInit = append(emotesToInit, value)
 	}
 
+	if err := refreshStreamLevels(db, time.Time{}); err != nil {
+		return fmt.Errorf("error refreshing stream levels: %w", err)
+	}
+
 	db.Exec("DELETE FROM top_clips")
 
 	for _, span := range timeSpansToTrack {
@@ -564,6 +590,11 @@ func refreshTopClipsCache(db *gorm.DB) error {
 
 	clipsToPush := make([]TopClip, 0, len(emoteMap)*50)
 
+	// the stream that just ended needs its final level before it is scored
+	if err := refreshStreamLevels(db, time.Now().AddDate(0, 0, -3)); err != nil {
+		return fmt.Errorf("error refreshing stream levels: %w", err)
+	}
+
 	// we run this function every time Nl logs off. the theory is to get the top daily clips,
 	// then compare to all time results, updating rankings based on counts, removing old clips.
 	// this should be more efficient than recomputing the entire rankings every time Nl logs off.
@@ -605,6 +636,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 			emoteSpanToClips[key] = append(emoteSpanToClips[key], Clip{
 				ClipID: result.ClipID,
 				Count:  result.Count,
+				Score:  result.Score,
 			})
 		}
 
@@ -612,10 +644,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 	}
 	for emoteSpan, clips := range emoteSpanToClips {
 		slices.SortFunc(clips, func(i, j Clip) int {
-			if i.Count > j.Count {
-				return -1
-			}
-			return 1
+			return cmp.Compare(j.Score, i.Score)
 		})
 		// ensure there's only one of each ClipID
 		filteredClips := make([]Clip, 0, len(clips))
@@ -648,6 +677,7 @@ func refreshTopClipsCache(db *gorm.DB) error {
 				EmoteID: emoteID,
 				Rank:    rank + 1,
 				Count:   clip.Count,
+				Score:   clip.Score,
 				Span:    TimeRange(span),
 			})
 		}

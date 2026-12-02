@@ -96,6 +96,8 @@ export interface components {
       clip_id: string;
       /** Format: int64 */
       count: number;
+      /** Format: double */
+      score: number;
       thumbnail: string;
       /** Format: date-time */
       time: string;
@@ -297,6 +299,8 @@ export interface components {
       ID: number;
       /** Format: int64 */
       Rank: number;
+      /** Format: double */
+      Score: number;
       Span: string;
       /** Format: date-time */
       UpdatedAt: string;
