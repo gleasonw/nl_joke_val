@@ -124,6 +124,12 @@ func main() {
 		return
 	}
 
+	// new columns must exist before chat counts are inserted
+	if err := prepareScoring(db); err != nil {
+		fmt.Println("error preparing clip scoring", err)
+		return
+	}
+
 	liveStatus := &LiveStatus{IsLive: false}
 	tokenManager := getTokenManager(db)
 
@@ -593,13 +599,10 @@ func countEmotes(
 	postInterval := time.NewTicker(10 * time.Second)
 	defer postInterval.Stop()
 
-	var counter map[int]float64
+	var counter *tickCounter
 
 	resetCounter := func() {
-		counter = make(map[int]float64)
-		for _, emote := range trackingEmotes {
-			counter[int(emote.ID)] = 0
-		}
+		counter = newTickCounter(trackingEmotes)
 	}
 
 	resetCounter()
@@ -607,21 +610,23 @@ func countEmotes(
 	for {
 		select {
 		case msg := <-message:
-			for _, messageText := range chatMessageTexts(string(msg.Data)) {
-				countChatMessage(messageText, trackingEmotes, counter, env.Debug)
+			for _, chat := range chatMessages(string(msg.Data)) {
+				countChatMessage(chat, trackingEmotes, counter, env.Debug)
 			}
 
 		case <-postInterval.C:
-			counts := make([]EmoteCount, 0, len(counter))
+			counts := make([]EmoteCount, 0, len(counter.counts))
 
-			for emoteId, count := range counter {
+			for emoteId, count := range counter.counts {
 				emote, ok := trackingEmotes[emoteId]
 				if !ok {
 					continue
 				}
+				chatters := int(counter.chatters[emoteId])
 				counts = append(counts, EmoteCount{
-					Count:   int(count),
-					EmoteID: int(emote.ID),
+					Count:    int(count),
+					Chatters: &chatters,
+					EmoteID:  int(emote.ID),
 				})
 			}
 
@@ -638,9 +643,7 @@ func countEmotes(
 				if _, ok := trackingEmotes[int(emote.ID)]; !ok {
 					fmt.Println("new emote", emote.Code)
 				}
-				if _, ok := counter[int(emote.ID)]; !ok {
-					counter[int(emote.ID)] = 0
-				}
+				counter.track(int(emote.ID))
 			}
 			trackingEmotes = refreshedEmotes
 
@@ -803,22 +806,87 @@ func splitAndGetLast(text string, splitter string) string {
 	return split_text[last]
 }
 
+type chatMessage struct {
+	User string
+	Text string
+}
+
 // Twitch often packs several IRC lines into one websocket frame, so pull out
-// the text of every chat message rather than just the last one.
-func chatMessageTexts(frame string) []string {
+// every chat message rather than just the last one.
+func chatMessages(frame string) []chatMessage {
 	const marker = " PRIVMSG #northernlion :"
-	texts := []string{}
+	messages := []chatMessage{}
 
 	for _, line := range strings.Split(frame, "\r\n") {
-		if idx := strings.Index(line, marker); idx != -1 {
-			texts = append(texts, line[idx+len(marker):])
+		idx := strings.Index(line, marker)
+		if idx == -1 {
+			continue
 		}
+		// prefix looks like ":nick!nick@nick.tmi.twitch.tv"
+		user := strings.TrimPrefix(line[:idx], ":")
+		if bang := strings.Index(user, "!"); bang != -1 {
+			user = user[:bang]
+		}
+		messages = append(messages, chatMessage{User: user, Text: line[idx+len(marker):]})
 	}
 
+	return messages
+}
+
+func chatMessageTexts(frame string) []string {
+	texts := []string{}
+	for _, message := range chatMessages(frame) {
+		texts = append(texts, message.Text)
+	}
 	return texts
 }
 
-func countChatMessage(messageText string, trackingEmotes map[int]Emote, counter map[int]float64, debug bool) {
+// tickCounter accumulates one 10 second tick of chat. counts is every
+// matching message; chatters lets each user contribute at most once per emote
+// per tick, so a few people spamming can't inflate a moment.
+type tickCounter struct {
+	counts   map[int]float64
+	chatters map[int]float64
+	seen     map[int]map[string]struct{}
+}
+
+func newTickCounter(trackingEmotes map[int]Emote) *tickCounter {
+	tc := &tickCounter{
+		counts:   make(map[int]float64),
+		chatters: make(map[int]float64),
+		seen:     make(map[int]map[string]struct{}),
+	}
+	for _, emote := range trackingEmotes {
+		tc.track(int(emote.ID))
+	}
+	return tc
+}
+
+func (tc *tickCounter) track(emoteID int) {
+	if _, ok := tc.counts[emoteID]; !ok {
+		tc.counts[emoteID] = 0
+		tc.chatters[emoteID] = 0
+	}
+}
+
+func (tc *tickCounter) add(emoteID int, user string, value float64) {
+	tc.counts[emoteID] += value
+
+	if user == "" {
+		tc.chatters[emoteID] += value
+		return
+	}
+	if tc.seen[emoteID] == nil {
+		tc.seen[emoteID] = make(map[string]struct{})
+	}
+	if _, ok := tc.seen[emoteID][user]; ok {
+		return
+	}
+	tc.seen[emoteID][user] = struct{}{}
+	tc.chatters[emoteID] += value
+}
+
+func countChatMessage(chat chatMessage, trackingEmotes map[int]Emote, counter *tickCounter, debug bool) {
 	twoEmoteId := -1
 
 	for _, emote := range trackingEmotes {
@@ -826,11 +894,11 @@ func countChatMessage(messageText string, trackingEmotes map[int]Emote, counter 
 			twoEmoteId = int(emote.ID)
 			continue
 		}
-		if strings.Contains(messageText, emote.Code) {
+		if strings.Contains(chat.Text, emote.Code) {
 			if debug {
 				fmt.Println("found emote", emote.Code)
 			}
-			counter[int(emote.ID)] += 1
+			counter.add(int(emote.ID), chat.User, 1)
 		}
 	}
 
@@ -838,10 +906,15 @@ func countChatMessage(messageText string, trackingEmotes map[int]Emote, counter 
 		return
 	}
 
-	if strings.Contains(messageText, "+") {
-		counter[twoEmoteId] += parseVal(splitAndGetLast(messageText, "+"))
-	} else if strings.Contains(messageText, "-") {
-		counter[twoEmoteId] -= parseVal(splitAndGetLast(messageText, "-"))
+	var vote float64
+	if strings.Contains(chat.Text, "+") {
+		vote = parseVal(splitAndGetLast(chat.Text, "+"))
+	} else if strings.Contains(chat.Text, "-") {
+		vote = -parseVal(splitAndGetLast(chat.Text, "-"))
+	}
+	// only real votes mark the user as seen, so "+1" doesn't swallow a later "+2"
+	if vote != 0 {
+		counter.add(twoEmoteId, chat.User, vote)
 	}
 }
 

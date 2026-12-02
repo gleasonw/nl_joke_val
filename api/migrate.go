@@ -22,6 +22,7 @@ type TopClip struct {
 	EmoteID int    `gorm:"index"`
 	Rank    int
 	Count   int
+	Score   float64
 	Span    TimeRange   `gorm:"index"`
 	Emote   Emote       `gorm:"foreignkey:EmoteID"`
 	Clip    FetchedClip `gorm:"references:ClipID"`
@@ -42,8 +43,11 @@ func (e *Emote) String() string {
 }
 
 type EmoteCount struct {
-	Id        int64
-	Count     int
+	Id    int64
+	Count int
+	// Chatters counts each user at most once per tick. Nil for rows recorded
+	// before it was tracked.
+	Chatters  *int
 	EmoteID   int
 	Emote     Emote
 	ClipID    string
