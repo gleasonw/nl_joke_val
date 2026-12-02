@@ -64,6 +64,11 @@ if (process.env.NODE_ENV === "production") {
   apiURL = "https://nljokeval-production.up.railway.app";
 }
 
+// lets local dev point at another API, e.g. VITE_API_URL=https://nljokeval-production.up.railway.app
+if (import.meta.env.VITE_API_URL) {
+  apiURL = import.meta.env.VITE_API_URL;
+}
+
 export { apiURL };
 
 export const { GET } = createClient<paths>({
@@ -83,3 +88,23 @@ export function formatClipScore(score: number | undefined): string | null {
   }
   return `${score >= 10 ? score.toFixed(0) : score.toFixed(1)}×`;
 }
+
+// "7.7×" / "12×"; null when the clip isn't scored yet
+export function formatScoreShort(score: number | undefined): string | null {
+  if (!score) {
+    return null;
+  }
+  return `${score >= 10 ? score.toFixed(0) : score.toFixed(1)}×`;
+}
+
+const compactNumber = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+
+export function formatCompact(n: number): string {
+  return compactNumber.format(n);
+}
+
+// old grouped "tracking stocks" from before each emote was counted separately
+export const retiredEmoteCodes = new Set(["lul_kekw_icant", "pog_pogcrazy_letsgo"]);

@@ -245,3 +245,15 @@ export async function getNextStreamDate(from?: string) {
 
   return result.data;
 }
+
+export async function getStreamWinners(year: number) {
+  const result = await GET("/api/stream_winners", {
+    params: { query: { year } },
+  });
+
+  if (result.error) {
+    throw new Error("Failed to fetch stream winners");
+  }
+
+  return result.data ?? [];
+}

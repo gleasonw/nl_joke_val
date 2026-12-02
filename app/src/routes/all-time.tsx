@@ -1,12 +1,15 @@
+import { ClipThumb } from "@/components/ClipThumb";
 import { TwitchClip } from "@/components/TwitchClip";
-import { useClipThumbnail, useTopClipHero } from "@/hooks";
+import { useTopClipHero } from "@/hooks";
 import { EmoteClipResponse, TopClip } from "@/types";
-import { clipScoreExplanation, formatClipScore } from "@/utils";
+import {
+  clipScoreExplanation,
+  formatCompact,
+  formatScoreShort,
+  retiredEmoteCodes,
+} from "@/utils";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import clsx from "clsx";
-import Highcharts from "highcharts";
-import HighchartsReact from "highcharts-react-official";
-import { ArrowRight } from "lucide-react";
 import React, { useMemo } from "react";
 import { z } from "zod";
 
@@ -14,215 +17,315 @@ const spans = ["9 hours", "1 week", "1 month", "1 year", "all"] as const;
 
 const allTimeSearchParams = z.object({
   span: z.enum(spans).default("all").optional(),
+  retired: z.boolean().optional(),
 });
 
 export const Route = createFileRoute("/all-time")({
-  component: AllTimeClips,
+  component: TrophyCase,
   validateSearch: allTimeSearchParams,
 });
 
-const spanToLabel = new Map([
+const spanToLabel = new Map<string, string>([
   ["9 hours", "Last stream"],
-  ["1 week", "Last week"],
-  ["1 month", "Last month"],
-  ["1 year", "Last year"],
+  ["1 week", "Week"],
+  ["1 month", "Month"],
+  ["1 year", "Year"],
   ["all", "All time"],
 ]);
 
-function AllTimeClips() {
-  const { span } = Route.useSearch();
-  const { data: heroClips } = useTopClipHero({ span });
-  const emotes = heroClips
-    ?.slice()
-    .sort((a, b) => b.sum - a.sum)
-    .map((e) => ({
-      Code: e.clips[0]?.Emote.Code ?? "",
-      HexColor: e.clips[0]?.Emote.HexColor ?? "",
-      Sum: Math.log10(e.sum),
-      EmoteURL: e.emote_url,
-    }));
-  const highChartsOptions = useMemo<Highcharts.Options>(
-    () => ({
-      chart: {
-        type: "bar",
-        height: 600,
-      },
-      xAxis: {
-        categories: emotes?.map((e) => e.Code) ?? [],
-        title: {
-          text: "Emotes",
-        },
-      },
-      yAxis: {
-        min: 0,
-        title: {
-          text: "Sum",
-        },
-      },
-      title: {
-        text: `Top emotes for ${spanToLabel.get(span ?? "all")} (log scale)`,
-      },
-      series: [
-        {
-          name: "Emote Usage",
-          data:
-            emotes?.map((e) => ({
-              name: e.Code,
-              color: e.HexColor,
-              y: e.Sum,
-            })) ?? [],
-          type: "bar",
-        },
-      ],
-      tooltip: {
-        formatter() {
-          const emote = emotes?.find((e) => e.Code === this.key);
-          return `
-            <strong>${this.key}</strong><br/>
-            <img src="${emote?.EmoteURL}" width="20" height="20" /><br/>
-            Sum: ${emote?.Sum}<br/>
-          `;
-        },
-      },
-      plotOptions: {
-        series: {
-          dataLabels: {
-            enabled: true,
-            useHTML: true,
-            formatter() {
-              const emote = emotes?.find((e) => e.Code === this.key);
-              return `
-                <div style="text-align: center; width: 20px; height: 20px; border-radius: 50%;">
-                  <img src="${emote?.EmoteURL}" width="20" height="20" /><br/>
-                </div>
-              `;
-            },
-          },
-        },
-      },
-    }),
-    [emotes, span],
-  );
-  return (
-    <div className="flex flex-col gap-10">
-      <span className="flex items-center justify-center gap-2 p-3">
-        {spans.map((s) => (
-          <Link
-            search={{ span: s }}
-            to="/all-time"
-            key={s}
-            className="border p-3 shadow-md"
-            activeProps={{ style: { outline: "2px solid" } }}
-          >
-            {spanToLabel.get(s)}
-          </Link>
-        ))}
-      </span>
-      {span === "1 year" || span === "all" ? (
-        <span className="text-sm italic text-gray-500">
-          lul_kekw_icant and pog_pogcrazy_letsgo are old tracking stocks for
-          grouped emotes -- I now track each emote separately
-        </span>
-      ) : null}
+const medals = {
+  1: { color: "hsl(var(--gold))", label: "1st", height: "h-12" },
+  2: { color: "#C9CED8", label: "2nd", height: "h-8" },
+  3: { color: "#D08A5A", label: "3rd", height: "h-5" },
+} as const;
 
-      <HighchartsReact highcharts={Highcharts} options={highChartsOptions} />
-      <div className="grid grid-cols-3">
-        {heroClips
-          ?.slice()
-          .sort((a, b) => a.emote_id - b.emote_id)
-          .map((e) => (
-            <EmoteClipsDisplay key={e.emote_id} topEmotes={e} />
+function clipDate(clip: TopClip) {
+  return new Date(clip.Clip.CreatedAt).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function TrophyCase() {
+  const { span = "all", retired = false } = Route.useSearch();
+  const { data: heroClips, isLoading } = useTopClipHero({ span });
+
+  const emotes = useMemo(
+    () =>
+      (heroClips ?? [])
+        .filter((e) => retired || !retiredEmoteCodes.has(e.code))
+        .filter((e) => e.clips.length > 0)
+        .sort((a, b) => b.sum - a.sum),
+    [heroClips, retired],
+  );
+
+  const hasRetired = heroClips?.some((e) => retiredEmoteCodes.has(e.code));
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-end gap-5">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[13px] font-semibold uppercase tracking-[0.14em] text-gold">
+            Hall of fame
+          </span>
+          <h1 className="text-4xl font-bold tracking-tight">
+            The trophy case
+          </h1>
+          <p className="max-w-xl text-[15px] text-muted-foreground">
+            The hardest chat reactions for every emote, scored against how busy
+            chat normally was that stream.
+          </p>
+        </div>
+        <div
+          role="group"
+          aria-label="Time span"
+          className="ml-auto flex flex-wrap gap-1 rounded-xl bg-card p-1"
+        >
+          {spans.map((s) => (
+            <Link
+              key={s}
+              to="/all-time"
+              search={(prev) => ({ ...prev, span: s })}
+              className={clsx(
+                "rounded-lg px-3.5 py-2.5 text-sm font-semibold",
+                s === span
+                  ? "bg-gold text-background"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {spanToLabel.get(s)}
+            </Link>
           ))}
+        </div>
       </div>
+
+      {isLoading ? (
+        <div className="h-40 animate-pulse rounded-2xl bg-card" />
+      ) : emotes.length === 0 ? (
+        <p className="rounded-2xl bg-card p-8 text-muted-foreground">
+          No clips for this span yet.
+        </p>
+      ) : (
+        <>
+          <ChampionBanner emotes={emotes} span={span} />
+          <section
+            aria-label="Trophies by emote"
+            className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          >
+            {emotes.map((e, i) => (
+              <EmoteTrophies key={e.emote_id} emote={e} rank={i + 1} />
+            ))}
+          </section>
+        </>
+      )}
+
+      {hasRetired ? (
+        <p className="text-sm text-muted-foreground">
+          lul_kekw_icant and pog_pogcrazy_letsgo are old tracking stocks for
+          grouped emotes, from before each emote was counted separately.{" "}
+          <Link
+            to="/all-time"
+            search={(prev) => ({ ...prev, retired: !retired })}
+            className="text-gold underline"
+          >
+            {retired ? "Hide them" : "Show them"}
+          </Link>
+        </p>
+      ) : null}
     </div>
   );
 }
 
-function EmoteClipsDisplay({ topEmotes }: { topEmotes: EmoteClipResponse }) {
-  const [playingIndex, setPlayingIndex] = React.useState<number | null>(null);
-  return (
-    <div className="flex flex-col gap-2 border" data-id={topEmotes.emote_id}>
-      <span className="flex">
-        <img src={topEmotes.emote_url} width="50" height="50" />
-        <button
-          className=" ml-auto flex items-center gap-2 opacity-50"
-          disabled
-        >
-          More
-          <ArrowRight />
-        </button>
-      </span>
+function ChampionBanner({
+  emotes,
+  span,
+}: {
+  emotes: EmoteClipResponse[];
+  span: string;
+}) {
+  const [playing, setPlaying] = React.useState(false);
+  const champion = emotes[0];
+  const candidates = emotes.flatMap((e) =>
+    e.clips.map((clip) => ({ clip, emote: e })),
+  );
+  const greatest = candidates.reduce<(typeof candidates)[number] | undefined>(
+    (best, c) => (!best || c.clip.Score > best.clip.Score ? c : best),
+    undefined,
+  );
+  if (!champion || !greatest) {
+    return null;
+  }
 
-      <span className="flex gap-2 p-5">
-        {topEmotes.clips.slice(0, 3).map((clip, index) => (
-          <button
-            key={index}
-            onClick={() => setPlayingIndex(index)}
-            className="flex flex-col"
-          >
-            <span
-              className={clsx({
-                "text-gray-500": playingIndex === index,
-                "scale-90": index === 1,
-                "scale-75": index === 2,
-              })}
-            >
-              <MaybeFetchThumbnail clip={clip} />
+  const total = emotes.reduce((sum, e) => sum + e.sum, 0);
+  const share = total ? Math.round((champion.sum / total) * 100) : 0;
+
+  return (
+    <section
+      aria-label="Champion"
+      className="flex flex-col gap-4 rounded-2xl bg-card p-6"
+    >
+      <div className="flex flex-wrap items-center gap-6">
+        <img
+          src={champion.emote_url}
+          alt={champion.code}
+          className="h-24 w-24 object-contain"
+        />
+        <div className="flex min-w-[240px] flex-1 flex-col gap-1">
+          <span className="text-[13px] font-semibold uppercase tracking-[0.12em] text-gold">
+            Champion · {spanToLabel.get(span)?.toLowerCase()}
+          </span>
+          <span className="text-3xl font-bold">{champion.code}</span>
+          <span className="text-[15px] text-muted-foreground">
+            {formatCompact(champion.sum)} uses · {share}% of the top{" "}
+            {emotes.length}
+          </span>
+        </div>
+        <button
+          onClick={() => setPlaying((p) => !p)}
+          className="flex min-w-[300px] flex-1 items-center gap-4 rounded-xl bg-background p-3 text-left"
+          title={clipScoreExplanation}
+        >
+          <ClipThumb
+            clipId={greatest.clip.ClipID}
+            thumbnail={greatest.clip.Clip.Thumbnail}
+            className="w-40 shrink-0"
+          />
+          <span className="flex flex-col gap-1">
+            <span className="flex items-center gap-2 text-xs text-muted-foreground">
+              <img
+                src={greatest.emote.emote_url}
+                alt=""
+                className="h-5 w-5 object-contain"
+              />
+              Greatest {greatest.emote.code} moment
             </span>
-            <ClipScore clip={clip} />
+            <span className="text-2xl font-bold text-gold">
+              {formatScoreShort(greatest.clip.Score) ?? greatest.clip.Count}{" "}
+              <span className="text-base font-semibold">normal chat</span>
+            </span>
+            <span className="text-[13px] text-muted-foreground">
+              {clipDate(greatest.clip)} · {greatest.clip.Count} reactions
+            </span>
+          </span>
+        </button>
+      </div>
+      {playing ? <TwitchClip clip_id={greatest.clip.ClipID} /> : null}
+    </section>
+  );
+}
+
+function EmoteTrophies({
+  emote,
+  rank,
+}: {
+  emote: EmoteClipResponse;
+  rank: number;
+}) {
+  const [playing, setPlaying] = React.useState<string | null>(null);
+  const [expanded, setExpanded] = React.useState(false);
+
+  const clips = emote.clips.slice().sort((a, b) => a.Rank - b.Rank);
+  // podium order: 2nd, 1st, 3rd
+  const places = [2, 1, 3] as const;
+  const podium = places.flatMap((place) => {
+    const clip = clips[place - 1];
+    return clip ? [{ clip, place }] : [];
+  });
+  const rest = clips.slice(3);
+
+  return (
+    <article
+      className="flex flex-col gap-3.5 rounded-2xl bg-card p-4"
+      data-id={emote.emote_id}
+    >
+      <div className="flex items-center gap-3">
+        <span className="w-6 font-mono text-sm text-muted-foreground">
+          {rank}
+        </span>
+        <img src={emote.emote_url} alt="" className="h-11 w-11 object-contain" />
+        <div className="flex flex-col">
+          <span className="text-lg font-bold">{emote.code}</span>
+          <span className="text-xs text-muted-foreground">
+            {formatCompact(emote.sum)} uses
+          </span>
+        </div>
+        {rest.length > 0 ? (
+          <button
+            onClick={() => setExpanded((x) => !x)}
+            className="ml-auto px-1 py-3 text-[13px] text-gold"
+            aria-expanded={expanded}
+          >
+            {expanded ? "Top 3 only" : `All ${clips.length} →`}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="grid grid-cols-3 items-end gap-2">
+        {podium.map(({ clip, place }) => (
+          <button
+            key={clip.ClipID}
+            onClick={() =>
+              setPlaying((p) => (p === clip.ClipID ? null : clip.ClipID))
+            }
+            className="flex flex-col gap-1.5 text-left"
+            title={`${medals[place].label}: ${clipDate(clip)} · ${clip.Count} reactions`}
+          >
+            <ClipThumb
+              clipId={clip.ClipID}
+              thumbnail={clip.Clip.Thumbnail}
+              className={clsx(playing === clip.ClipID && "opacity-60")}
+            >
+              <span
+                className="absolute inset-0 rounded-lg outline outline-2 -outline-offset-2"
+                style={{ outlineColor: medals[place].color }}
+              />
+            </ClipThumb>
+            <span
+              className="text-[15px] font-bold"
+              style={{ color: medals[place].color }}
+            >
+              {formatScoreShort(clip.Score) ?? clip.Count}
+            </span>
+            <span
+              className={clsx(
+                "flex justify-center rounded-t-md pt-1 text-xs font-bold text-background",
+                medals[place].height,
+              )}
+              style={{ background: medals[place].color }}
+            >
+              {medals[place].label}
+            </span>
           </button>
         ))}
-      </span>
-      {playingIndex !== null ? (
-        !topEmotes.clips[playingIndex] ? null : (
-          <TwitchClip clip_id={topEmotes.clips[playingIndex].ClipID} />
-        )
+      </div>
+
+      {expanded ? (
+        <ol className="flex flex-col" start={4}>
+          {rest.map((clip) => (
+            <li key={clip.ClipID}>
+              <button
+                onClick={() =>
+                  setPlaying((p) => (p === clip.ClipID ? null : clip.ClipID))
+                }
+                className="flex w-full items-center gap-3 border-t border-border py-2.5 text-left text-sm"
+              >
+                <span className="w-6 font-mono text-muted-foreground">
+                  {clip.Rank}
+                </span>
+                <span className="font-semibold">
+                  {formatScoreShort(clip.Score) ?? clip.Count}
+                </span>
+                <span className="ml-auto text-muted-foreground">
+                  {clipDate(clip)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ol>
       ) : null}
-    </div>
-  );
-}
 
-function ClipScore({ clip }: { clip: TopClip }) {
-  const score = formatClipScore(clip.Score);
-  if (!score) {
-    return <span>{clip.Count}</span>;
-  }
-  return (
-    <span className="flex flex-col" title={clipScoreExplanation}>
-      <span className="text-lg font-semibold leading-tight">{score}</span>
-      <span className="text-xs text-gray-500">normal chat</span>
-      <span className="text-xs text-gray-400">{clip.Count} reactions</span>
-    </span>
-  );
-}
-
-function MaybeFetchThumbnail({ clip }: { clip?: TopClip }) {
-  if (!clip) {
-    return <span>No clip</span>;
-  }
-  if (!clip.Clip.Thumbnail) {
-    return <FetchThumbnailForClip clip={clip} />;
-  }
-  return <ClipThumbnail thumbnail={clip.Clip.Thumbnail} />;
-}
-
-function FetchThumbnailForClip({ clip }: { clip: TopClip }) {
-  const { data: thumbnail } = useClipThumbnail(clip.ClipID);
-  if (!thumbnail) {
-    return <span>Loading thumbnail...</span>;
-  }
-  return <ClipThumbnail thumbnail={thumbnail.thumbnail_url} />;
-}
-
-function ClipThumbnail({ thumbnail }: { thumbnail: string }) {
-  return (
-    <img
-      src={thumbnail}
-      width="309"
-      height="174"
-      data-loading="true"
-      onLoad={(e) => e.currentTarget.removeAttribute("data-loading")}
-      className={"[data-loading=true]:animate-pulse bg-gray-100"}
-    />
+      {playing ? <TwitchClip clip_id={playing} /> : null}
+    </article>
   );
 }

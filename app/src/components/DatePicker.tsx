@@ -16,7 +16,8 @@ export function DatePicker() {
   const handleUpdateURL = useDashboardNavigate();
   const { from } = useDashboardState();
 
-  const date = from ? new Date(from) : undefined;
+  // `from` is a UTC midnight; read its calendar date so it doesn't shift a day in US timezones
+  const date = from ? utcCalendarDate(from) : undefined;
 
   return (
     <Popover>
@@ -42,6 +43,11 @@ export function DatePicker() {
       </PopoverContent>
     </Popover>
   );
+}
+
+function utcCalendarDate(iso: string) {
+  const d = new Date(iso);
+  return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
 
 function toLocalIso(date: Date) {

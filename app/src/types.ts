@@ -50,3 +50,5 @@ export type EmoteClipResponse = components["schemas"]["EmoteWithClips"];
 export type TopClipSpan = NonNullable<
   paths["/api/hero_all_time_clips"]["get"]["parameters"]["query"]
 >["span"];
+
+export type StreamWinner = components["schemas"]["StreamWinner"];

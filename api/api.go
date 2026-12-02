@@ -237,6 +237,10 @@ func main() {
 		return selectLatestPercentGrowth(*input, db)
 	})
 
+	huma.Get(api, "/api/stream_winners", func(ctx context.Context, input *StreamWinnersInput) (*StreamWinnersOutput, error) {
+		return selectStreamWinners(*input, db)
+	})
+
 	huma.Get(api, "/api/emote_sums", func(ctx context.Context, input *EmoteSumInput) (*EmoteSumOutput, error) {
 		return selectSums(db, *input)
 	})

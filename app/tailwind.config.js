@@ -19,6 +19,8 @@ module.exports = {
     extend: {
       colors: {
         border: "hsl(var(--border))",
+        brand: "hsl(var(--brand))",
+        gold: "hsl(var(--gold))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",
         background: "hsl(var(--background))",

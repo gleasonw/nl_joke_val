@@ -27,6 +27,7 @@ import {
   getPreviousStreamDate,
   getSeries,
   getSeriesGreatest,
+  getStreamWinners,
 } from "./api";
 import { useCallback, useMemo } from "react";
 import { useNavigate } from "@tanstack/react-router";
@@ -277,7 +278,7 @@ export function usePlottedEmotes() {
   return useSeriesPicker(topFive?.Emotes);
 }
 
-function useSeriesPicker(
+export function useSeriesPicker(
   topFive?: EmoteSum[],
 ): Pick<Emote, "Url" | "Code" | "HexColor" | "ID">[] {
   const { series } = useDashboardState();
@@ -426,4 +427,11 @@ export function useTimeSeriesOptions(args: HighchartsInputs) {
     }),
     [currentState, data, navigate, chartType, seriesParams],
   );
+}
+
+export function useStreamWinners(year: number) {
+  return useQuery({
+    queryFn: () => getStreamWinners(year),
+    queryKey: ["streamWinners", year],
+  });
 }

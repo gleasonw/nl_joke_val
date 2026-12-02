@@ -4,6 +4,9 @@ import { RouterProvider, createRouter } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "../app/globals.css";
 import React from "react";
+import { applyChartTheme } from "./lib/chartTheme";
+
+applyChartTheme();
 
 // Import the generated route tree
 import { routeTree } from "./routeTree.gen";

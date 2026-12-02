@@ -17,6 +17,10 @@ export interface paths {
     /** Get API emote growth */
     get: operations["get-api-emote-growth"];
   };
+  "/api/stream_winners": {
+    /** Get API stream winners */
+    get: operations["get-api-stream-winners"];
+  };
   "/api/emote_sums": {
     /** Get API emote sums */
     get: operations["get-api-emote-sums"];
@@ -191,6 +195,19 @@ export interface components {
       Span: "1 minute" | "30 minutes" | "1 hour" | "9 hours";
       /** Format: date-time */
       To: string;
+    };
+    StreamWinner: {
+      code: string;
+      /** Format: date-time */
+      day: string;
+      /** Format: int64 */
+      emote_id: number;
+      emote_url: string;
+      hex_color: string;
+      /** Format: int64 */
+      sum: number;
+      /** Format: int64 */
+      total: number;
     };
     EmoteSumReport: {
       /**
@@ -407,6 +424,27 @@ export interface operations {
     };
   };
   /** Get API emote sums */
+  "get-api-stream-winners": {
+    parameters: {
+      query?: {
+        year?: number;
+      };
+    };
+    responses: {
+      /** @description OK */
+      200: {
+        content: {
+          "application/json": components["schemas"]["StreamWinner"][] | null;
+        };
+      };
+      /** @description Error */
+      default: {
+        content: {
+          "application/problem+json": components["schemas"]["ErrorModel"];
+        };
+      };
+    };
+  };
   "get-api-emote-sums": {
     parameters: {
       query?: {
