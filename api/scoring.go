@@ -72,37 +72,51 @@ func streamLevelsCTE() string {
 	)`, streamLevelSelect("created_at >= "+todayStart))
 }
 
-// prepareScoring makes sure the schema exists and the stored scores match the
-// current scoring. Run once at startup, before ingesting chat.
+// prepareScoring adds the scoring columns, which must exist before chat counts
+// are inserted, then backfills in the background. Backfilling scans every
+// past stream, which can take a while on the full history, so it must not
+// hold up startup. Until it finishes, past streams have no level: clip queries
+// skip them and stored top clips show raw counts.
 func prepareScoring(db *gorm.DB) error {
 	if err := ensureScoringSchema(db); err != nil {
 		return err
 	}
+	go func() {
+		if err := backfillScoring(db); err != nil {
+			fmt.Println("error backfilling clip scoring", err)
+		}
+	}()
+	return nil
+}
 
-	var haveLevels bool
+func backfillScoring(db *gorm.DB) error {
+	var haveLevels, unscored bool
 	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM stream_levels)").Scan(&haveLevels).Error; err != nil {
 		return err
 	}
-	since := time.Now().AddDate(0, 0, -3)
-	if !haveLevels {
-		since = time.Time{}
-	}
-	if err := refreshStreamLevels(db, since); err != nil {
-		return fmt.Errorf("refreshing stream levels: %w", err)
-	}
-
-	// top clips ranked before scores existed need a full rebuild
-	var unscored bool
 	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM top_clips WHERE score IS NULL)").Scan(&unscored).Error; err != nil {
 		return err
 	}
+
+	started := time.Now()
+
 	if unscored {
-		go func() {
-			fmt.Println("rebuilding top clips with stream-relative scores")
-			if err := initializeTopClips(db); err != nil {
-				fmt.Println("error rebuilding top clips", err)
-			}
-		}()
+		// top clips ranked before scores existed need a full rebuild, which
+		// also computes every stream's level
+		fmt.Println("rebuilding top clips with stream-relative scores")
+		if err := initializeTopClips(db); err != nil {
+			return fmt.Errorf("rebuilding top clips: %w", err)
+		}
+	} else {
+		since := time.Now().AddDate(0, 0, -3)
+		if !haveLevels {
+			since = time.Time{}
+		}
+		if err := refreshStreamLevels(db, since); err != nil {
+			return fmt.Errorf("refreshing stream levels: %w", err)
+		}
 	}
+
+	fmt.Println("clip scoring backfill finished in", time.Since(started).Round(time.Second))
 	return nil
 }
