@@ -88,9 +88,7 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 	}
 
 	rollingSumQuery := fmt.Sprintf(`
-	SELECT created_at,
-		SUM(%[1]s) OVER moment AS rolling_sum,
-		AVG(%[1]s) OVER moment AS rolling_avg
+	SELECT created_at, SUM(%s) OVER moment AS rolling_sum
 	FROM emote_counts
 	WHERE emote_id = $1
 	`, emoteValueSQL)
@@ -119,17 +117,17 @@ func selectClipsFromEmotePeaks(p ClipCountsInput, db *gorm.DB) (*ClipCountsOutpu
 	)`, rollingSumQuery, p.Grouping)
 
 	// rank by the reaction relative to how busy chat was that stream. score is
-	// this emote's average per tick during the moment over the stream's usual
-	// per-tick emote activity, so 3.0 means "3x a normal 10 seconds of chat"
-	// whatever the window size.
+	// this emote's activity per 10 seconds during the moment over the stream's
+	// usual emote activity per 10 seconds, so 3.0 means "3x a normal 10
+	// seconds of chat" whatever the window size.
 	scoredQuery := fmt.Sprintf(`
 	WITH %s,
 	rolling AS (%s)
-	SELECT rolling.created_at, rolling.rolling_sum, rolling.rolling_avg / stream_level.level AS score
+	SELECT rolling.created_at, rolling.rolling_sum, rolling.rolling_sum / %s / stream_level.level AS score
 	FROM rolling
 	JOIN stream_level ON stream_level.day = (rolling.created_at AT TIME ZONE 'UTC')::date
 	ORDER BY score %s, rolling.created_at DESC
-	LIMIT $2`, streamLevelsCTE(), rollingSumQuery, p.Order)
+	LIMIT $2`, streamLevelsCTE(), rollingSumQuery, windowSlotsSQL(p.Grouping), p.Order)
 
 	var peaks []rollingPeak
 	candidateLimit := p.Limit * candidatesPerPeak
