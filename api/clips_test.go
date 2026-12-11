@@ -45,3 +45,18 @@ func TestSuppressNearbyPeaksStopsAtLimit(t *testing.T) {
 		t.Fatalf("got %v, want the first 3 candidates", got)
 	}
 }
+
+func TestLevelEmoteCodesCoverBothEras(t *testing.T) {
+	codes := map[string]bool{}
+	for _, code := range levelEmoteCodes() {
+		codes[code] = true
+	}
+	for _, want := range []string{lul_kekw_icant, pog_pogcrazy_letsgo, "LUL", "KEKW", "ICANT", "Pog", "Cereal"} {
+		if !codes[want] {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if codes["two"] {
+		t.Errorf("+2/-2 can go negative and must not count toward the level")
+	}
+}
