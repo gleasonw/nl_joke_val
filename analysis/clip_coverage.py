@@ -75,6 +75,7 @@ ONSET_LOOKBACK = timedelta(seconds=90)
 # ticks around a peak whose clips we look up (the onset can be up to 90s back)
 NEIGHBOURS_BEFORE = timedelta(seconds=100)
 NEIGHBOURS_AFTER = timedelta(seconds=60)
+EDGE_TICKS = 15  # clips per stream looked up at the stream's end
 
 
 @dataclass
@@ -290,7 +291,7 @@ def nearest_clip(tick_times: list[datetime], tick_ids: list[str], clicked: datet
 
 def collect(conn, days: int, emotes_per_stream: int, peaks_per_emote: int) -> tuple[list[Peak], dict]:
     peaks: list[Peak] = []
-    tick_stats = {"ticks": 0, "ticks_with_clip": 0, "per_day": []}
+    tick_stats = {"ticks": 0, "ticks_with_clip": 0, "per_day": [], "edges": []}
     stream_list = stream_days(conn, days)
     print(f"{len(stream_list)} stream days in the last {days} days", file=sys.stderr)
     for day in stream_list:
@@ -299,6 +300,11 @@ def collect(conn, days: int, emotes_per_stream: int, peaks_per_emote: int) -> tu
         tick_stats["ticks"] += len(tick_ids)
         tick_stats["ticks_with_clip"] += with_clip
         tick_stats["per_day"].append((day, len(tick_ids), with_clip))
+        # the last clips before the stream ended: if a clip holds footage from
+        # after the call, these come out shorter than the rest
+        clip_ticks = [(t, c) for t, c in zip(tick_times, tick_ids) if c != NO_CLIP]
+        if clip_ticks:
+            tick_stats["edges"].append({"day": day, "last_clip_tick": clip_ticks[-1][0], "ticks": clip_ticks[-EDGE_TICKS:]})
 
         for emote_rank, (emote_id, code) in enumerate(top_emotes(conn, day, emotes_per_stream), start=1):
             rows = emote_rows(conn, day, emote_id)
@@ -351,8 +357,9 @@ def parse_ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def twitch_geometry(clip_ids: set[str], client_id: str, client_secret: str) -> tuple[dict[str, ClipGeom], dict]:
-    """Absolute footage span of each clip: the VOD's start + vod_offset."""
+def twitch_geometry(clip_ids: set[str], client_id: str, client_secret: str) -> tuple[dict[str, ClipGeom], dict, dict[str, float]]:
+    """Absolute footage span of each clip: the VOD's start + vod_offset.
+    Also returns every found clip's duration."""
     stats = {"asked": len(clip_ids), "found": 0, "with_vod_offset": 0}
     with httpx.Client(timeout=30) as http:
         token = http.post(
@@ -397,7 +404,7 @@ def twitch_geometry(clip_ids: set[str], client_id: str, client_secret: str) -> t
             video_start=video_start,
         )
     stats["with_vod_offset"] = len(geoms)
-    return geoms, stats
+    return geoms, stats, {c["id"]: float(c["duration"]) for c in clips}
 
 
 # ------------------------------------------------------------------ report
@@ -420,7 +427,8 @@ def covers(g: ClipGeom, p: Peak, lag: float, setup: float) -> bool:
     return g.start <= end - timedelta(seconds=setup) and end <= g.end
 
 
-def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | None, twitch_stats: dict | None, args) -> str:
+def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | None, twitch_stats: dict | None,
+           durations: dict[str, float] | None, args) -> str:
     out: list[str] = []
     w = out.append
     dash = [p for p in peaks if p.peak_rank == 1]
@@ -458,7 +466,29 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
         w("Skipped: set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET to run it.\n")
         return "\n".join(out)
     w(f"Twitch returned {twitch_stats['found']} of {twitch_stats['asked']} clips; "
-      f"{twitch_stats['with_vod_offset']} still have a VOD to place them (VODs expire, so older streams drop out).\n")
+      f"{twitch_stats['with_vod_offset']} still have a VOD to place them (VODs expire, so older streams drop out). "
+      f"Clips with a video_id: {twitch_stats.get('with_video_id')}, with a vod_offset: {twitch_stats.get('with_raw_vod_offset')}, "
+      f"videos found: {twitch_stats.get('videos_found')}.\n")
+
+    w("### Stream end probe\n")
+    w(f"Clip durations (all found clips): {quantiles(list(durations.values()))} s. "
+      "The last clips before each stream ended, by how long before the stream's last clip they were made. "
+      "A clip that holds footage from after its API call is cut short when the stream ends within that time.\n")
+    w("| ticks before last clip | seconds before | median duration | min duration | streams |")
+    w("|---|---|---|---|---|")
+    for k in range(EDGE_TICKS - 1, -1, -1):
+        durs, secs = [], []
+        for e in tick_stats["edges"]:
+            if len(e["ticks"]) > k:
+                t, cid = e["ticks"][-1 - k]
+                if cid in durations:
+                    durs.append(durations[cid])
+                    secs.append((e["last_clip_tick"] - t).total_seconds())
+        if durs:
+            w(f"| {k} | {statistics.median(secs):.0f} | {statistics.median(durs):.1f} | {min(durs):.1f} | {len(durs)} |")
+    w("")
+    if not geoms:
+        return "\n".join(out)
 
     # clip geometry relative to the row that created it
     rel_start, rel_end, durations, created_vs_row = [], [], [], []
@@ -580,7 +610,7 @@ def main() -> None:
         print(f"database host {conn.info.host}:{conn.info.port}", file=sys.stderr)
         peaks, tick_stats = collect(conn, args.days, args.emotes_per_stream, args.peaks_per_emote)
 
-    geoms = twitch_stats = None
+    geoms = twitch_stats = durations = None
     # CLIENT_ID / CLIENT_SECRET are the bot service's own variable names
     client_id = os.environ.get("TWITCH_CLIENT_ID") or os.environ.get("CLIENT_ID")
     client_secret = os.environ.get("TWITCH_CLIENT_SECRET") or os.environ.get("CLIENT_SECRET")
@@ -589,11 +619,12 @@ def main() -> None:
         ids |= {p.click_smooth5_clip for p in peaks if p.click_smooth5_clip}
         ids |= {p.click_raw_clip for p in peaks if p.click_raw_clip}
         ids |= {cid for p in peaks for _, cid in p.neighbours}
+        ids |= {cid for e in tick_stats["edges"] for _, cid in e["ticks"]}
         print(f"looking up {len(ids)} clips on Twitch", file=sys.stderr)
-        geoms, twitch_stats = twitch_geometry(ids, client_id, client_secret)
+        geoms, twitch_stats, durations = twitch_geometry(ids, client_id, client_secret)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    text = report(peaks, tick_stats, geoms, twitch_stats, args)
+    text = report(peaks, tick_stats, geoms, twitch_stats, durations, args)
     (args.out / "report.md").write_text(text)
     write_csv(peaks, geoms, args.out / "peaks.csv")
     print(text)
