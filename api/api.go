@@ -99,6 +99,16 @@ func (ls *LiveStatus) setLiveStatus(liveStatusUpdate bool, db *gorm.DB) {
 
 func main() {
 
+	// TEMPORARY (clip coverage analysis): a Railway fork of production shares
+	// its Twitch credentials and a copy of its refresh tokens, so don't connect
+	// to chat or refresh tokens anywhere but production.
+	if name := os.Getenv("RAILWAY_ENVIRONMENT_NAME"); name != "" && name != "production" {
+		fmt.Println("not the production environment (" + name + "), idling")
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+
 	env := GetConfig()
 
 	db, err := gorm.Open(postgres.Open(env.DatabaseUrl))
