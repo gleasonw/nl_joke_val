@@ -1,0 +1,9 @@
+# Runs the spike transcription pass inside a Railway environment (needs the
+# service's DATABASE_URL, plus internet for Twitch clips and the Whisper
+# model). Build with the repository root as context. Results are served on
+# port 8080 (private network) from /tmp/out while and after it runs.
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+WORKDIR /app
+COPY analysis/clip_coverage.py analysis/clip_transcripts.py ./
+RUN uv run --script clip_transcripts.py --help > /dev/null
+CMD ["sh", "-c", "echo private domain $RAILWAY_PRIVATE_DOMAIN; mkdir -p /tmp/out; python3 -m http.server 8080 --bind :: --directory /tmp/out > /dev/null 2>&1 & uv run --script clip_transcripts.py --days ${COVERAGE_DAYS:-400} --out /tmp/out; echo TRANSCRIPTS_EXIT $?; sleep infinity"]

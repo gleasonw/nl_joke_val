@@ -118,6 +118,8 @@ class Peak:
     click_smooth5_row: datetime | None = None
     # ticks around the peak that have clips, for "what if we picked another one"
     neighbours: list[tuple[datetime, str]] = field(default_factory=list)
+    # this emote's 10s rows around the peak (time, value), for showing the reaction
+    series: list[tuple[datetime, int]] = field(default_factory=list)
 
     @property
     def reaction_start(self) -> datetime:
@@ -319,6 +321,7 @@ def collect(conn, days: int, emotes_per_stream: int, peaks_per_emote: int) -> tu
                 in_window = window(rows, times, peak_time - CLIP_PICK_BEFORE, peak_time + CLIP_PICK_AFTER)
                 busiest = max(in_window, key=lambda r: (r.value, -r.t.timestamp()))
                 onset, baseline = burst_onset(rows, times, busiest)
+                series = [(r.t, r.value) for r in window(rows, times, busiest.t - timedelta(seconds=70), busiest.t + timedelta(seconds=40))]
                 chosen = pick_clip_row(rows, times, peak_time)
                 p = Peak(
                     day=day,
@@ -330,6 +333,7 @@ def collect(conn, days: int, emotes_per_stream: int, peaks_per_emote: int) -> tu
                     busiest_row=busiest.t,
                     onset_row=onset.t,
                     baseline=baseline,
+                    series=series,
                 )
                 if chosen and chosen.clip_id != NO_CLIP:
                     p.chosen_row, p.chosen_clip = chosen.t, chosen.clip_id
@@ -613,7 +617,7 @@ def spot_checks(w, peaks: list[Peak], geoms: dict[str, ClipGeom], vod: bool) -> 
 
 
 def write_csv(peaks: list[Peak], geoms: dict[str, ClipGeom] | None, path: Path) -> None:
-    fields = [f for f in Peak.__dataclass_fields__ if f != "neighbours"]
+    fields = [f for f in Peak.__dataclass_fields__ if f not in ("neighbours", "series")]
     with path.open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(fields + ["clip_start", "clip_end", "trigger_end_lag5", "covers_lag5_setup0", "covers_lag5_setup10"])
