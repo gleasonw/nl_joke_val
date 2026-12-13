@@ -90,6 +90,8 @@ class ClipGeom:
     start: datetime
     end: datetime
     twitch_created: datetime
+    video_id: str
+    video_start: datetime
 
 
 @dataclass
@@ -378,11 +380,14 @@ def twitch_geometry(clip_ids: set[str], client_id: str, client_secret: str) -> t
         video = videos.get(c.get("video_id") or "")
         if c.get("vod_offset") is None or not video:
             continue
-        start = parse_ts(video["created_at"]) + timedelta(seconds=c["vod_offset"])
+        video_start = parse_ts(video["created_at"])
+        start = video_start + timedelta(seconds=c["vod_offset"])
         geoms[c["id"]] = ClipGeom(
             start=start,
             end=start + timedelta(seconds=float(c["duration"])),
             twitch_created=parse_ts(c["created_at"]),
+            video_id=video["id"],
+            video_start=video_start,
         )
     stats["with_vod_offset"] = len(geoms)
     return geoms, stats
@@ -517,6 +522,22 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
                 cells.append(pct(hit, total))
             w(f"| {ref_name} {k:+d} | " + " | ".join(cells) + " |")
     w("")
+
+    # ---- spot checks
+    w("### Spot checks\n")
+    w("Dashboard spikes whose chosen clip misses the punchline (lag 5s, setup 0s), then a few hits. "
+      "The VOD link opens 20s before the estimated trigger, so you can compare it with the clip.\n")
+    misses = [p for p in placed_dash if not covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
+    hits = [p for p in placed_dash if covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
+    for label, sample in (("miss", misses[:12]), ("hit", hits[:6])):
+        for p in sample:
+            g = geoms[p.chosen_clip]
+            vod_t = max(0, int((p.trigger_end(DEFAULT_LAG) - g.video_start).total_seconds()) - 20)
+            into = (p.trigger_end(DEFAULT_LAG) - g.start).total_seconds()
+            w(f"- {label}: {p.day} {p.emote} (trigger {into:+.0f}s into clip) "
+              f"clip https://clips.twitch.tv/{p.chosen_clip} · "
+              f"VOD https://www.twitch.tv/videos/{g.video_id}?t={vod_t // 3600}h{vod_t % 3600 // 60}m{vod_t % 60}s")
+    w("")
     return "\n".join(out)
 
 
@@ -549,10 +570,13 @@ def main() -> None:
         sys.exit("DATABASE_URL is required")
     with psycopg.connect(dsn) as conn:
         conn.read_only = True
+        print(f"database host {conn.info.host}:{conn.info.port}", file=sys.stderr)
         peaks, tick_stats = collect(conn, args.days, args.emotes_per_stream, args.peaks_per_emote)
 
     geoms = twitch_stats = None
-    client_id, client_secret = os.environ.get("TWITCH_CLIENT_ID"), os.environ.get("TWITCH_CLIENT_SECRET")
+    # CLIENT_ID / CLIENT_SECRET are the bot service's own variable names
+    client_id = os.environ.get("TWITCH_CLIENT_ID") or os.environ.get("CLIENT_ID")
+    client_secret = os.environ.get("TWITCH_CLIENT_SECRET") or os.environ.get("CLIENT_SECRET")
     if not args.skip_twitch and client_id and client_secret:
         ids = {p.chosen_clip for p in peaks if p.chosen_clip}
         ids |= {p.click_smooth5_clip for p in peaks if p.click_smooth5_clip}
