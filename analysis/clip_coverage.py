@@ -487,10 +487,45 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
         if durs:
             w(f"| {k} | {statistics.median(secs):.0f} | {statistics.median(durs):.1f} | {min(durs):.1f} | {len(durs)} |")
     w("")
-    if not geoms:
-        return "\n".join(out)
+    w(f"- Burst onset to busiest row: {quantiles([(p.busiest_row - p.onset_row).total_seconds() for p in peaks])} s")
+    w(f"- Busiest row to the chosen clip's row: "
+      f"{quantiles([(p.chosen_row - p.busiest_row).total_seconds() for p in peaks if p.chosen_row])} s")
+    w("")
+    if geoms:
+        geometry_section(w, peaks, geoms)
+        coverage_sections(w, peaks, geoms, "Measured from VODs")
+        spot_checks(w, peaks, geoms, vod=True)
+    else:
+        w("No clip has a VOD, so a clip's footage can't be placed on the stream's timeline directly. "
+          "The sections below assume each clip holds a fixed window around the moment it was made "
+          "(its row time), under each of two models.\n")
+        for label, before, after in GEOMETRY_MODELS:
+            coverage_sections(w, peaks, modeled_geoms(peaks, before, after), label)
+        label, before, after = GEOMETRY_MODELS[0]
+        spot_checks(w, peaks, modeled_geoms(peaks, before, after), vod=False)
+    return "\n".join(out)
 
-    # clip geometry relative to the row that created it
+
+GEOMETRY_MODELS = [
+    ("Model A: the 30s before the API call (the code's comment; fits the stream end probe)", -30, 0),
+    ("Model B: 25s before to 5s after the call (Twitch's docs)", -25, 5),
+]
+
+
+def modeled_geoms(peaks: list[Peak], before: float, after: float) -> dict[str, ClipGeom]:
+    rows: dict[str, datetime] = {}
+    for p in peaks:
+        for t, cid in p.neighbours:
+            rows[cid] = t
+        for t, cid in ((p.chosen_row, p.chosen_clip), (p.click_raw_row, p.click_raw_clip),
+                       (p.click_smooth5_row, p.click_smooth5_clip)):
+            if t and cid:
+                rows[cid] = t
+    return {cid: ClipGeom(start=t + timedelta(seconds=before), end=t + timedelta(seconds=after),
+                          twitch_created=t, video_id="", video_start=t) for cid, t in rows.items()}
+
+
+def geometry_section(w, peaks: list[Peak], geoms: dict[str, ClipGeom]) -> None:
     rel_start, rel_end, durations, created_vs_row = [], [], [], []
     for p in peaks:
         for t, cid in p.neighbours:
@@ -507,17 +542,16 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
     w(f"- Twitch's clip created_at minus our row time: {quantiles(created_vs_row)} s")
     w("")
 
+
+def coverage_sections(w, peaks: list[Peak], geoms: dict[str, ClipGeom], label: str) -> None:
+    dash = [p for p in peaks if p.peak_rank == 1]
     placed = [p for p in peaks if p.chosen_clip and p.chosen_clip in geoms]
     placed_dash = [p for p in placed if p.peak_rank == 1]
-    w("### Where the trigger falls\n")
-    w(f"Trigger end = burst onset row - 10s - lag. {len(placed)} peaks ({len(placed_dash)} dashboard spikes) have a placed clip.\n")
+    w(f"### {label}\n")
     pos = [(p.trigger_end(DEFAULT_LAG) - geoms[p.chosen_clip].start).total_seconds() for p in placed]
-    w(f"- Trigger end, seconds into the chosen clip (lag {DEFAULT_LAG:.0f}s): {quantiles(pos)}")
-    w(f"- Burst onset to busiest row: {quantiles([(p.busiest_row - p.onset_row).total_seconds() for p in peaks])} s")
-    w("")
-
-    w("### Coverage of the chosen clip\n")
-    w("Share of peaks whose chosen clip spans [trigger end - setup, trigger end].\n")
+    w(f"Trigger end, seconds into the chosen 30s clip (lag {DEFAULT_LAG:.0f}s): {quantiles(pos)}. "
+      f"Everything before that point in the clip is setup.\n")
+    w("Share of peaks whose chosen clip spans [trigger end - setup, trigger end]:\n")
     w("| lag \\ setup | " + " | ".join(f"{s:.0f}s" for s in SETUP_SWEEP) + " |")
     w("|---|" + "---|" * len(SETUP_SWEEP))
     for lag in LAG_SWEEP:
@@ -527,25 +561,17 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
     for setup in (0.0, 10.0):
         w(f"- Dashboard spikes only, setup {setup:.0f}s, lag {DEFAULT_LAG:.0f}s: "
           f"{pct(sum(covers(geoms[p.chosen_clip], p, DEFAULT_LAG, setup) for p in placed_dash), len(placed_dash))}")
-    w("")
-
-    w("### Clicking the chart's peak\n")
-    w("The clip selectNearestClip returns when you click the top of the hump.\n")
-    for label, row_attr, clip_attr in [("Past stream (smoothed)", "click_smooth5_row", "click_smooth5_clip"),
-                                       ("No smoothing", "click_raw_row", "click_raw_clip")]:
+    for name, clip_attr in [("Clicking the top of the hump on a past stream", "click_smooth5_clip"),
+                            ("Clicking the peak with no smoothing", "click_raw_clip")]:
         hits = [p for p in dash if getattr(p, clip_attr) in geoms]
-        w(f"- {label}: trigger in clip (setup 0s) {pct(sum(covers(geoms[getattr(p, clip_attr)], p, DEFAULT_LAG, 0) for p in hits), len(hits))}, "
+        w(f"- {name}: trigger in clip {pct(sum(covers(geoms[getattr(p, clip_attr)], p, DEFAULT_LAG, 0) for p in hits), len(hits))}, "
           f"with 10s of setup {pct(sum(covers(geoms[getattr(p, clip_attr)], p, DEFAULT_LAG, 10) for p in hits), len(hits))}")
     w("")
-
-    # ---- what if we chose differently
-    w("### Picking a different tick\n")
-    w(f"Coverage (lag {DEFAULT_LAG:.0f}s) if we took the clip from the tick N ticks after a reference row "
-      "instead (only ticks that have a clip with a VOD).\n")
+    w(f"If we took the clip from N ticks after a reference row instead (lag {DEFAULT_LAG:.0f}s):\n")
     w("| rule | setup 0s | setup 10s | setup 20s |")
     w("|---|---|---|---|")
     for ref_name, ref in [("busiest row", "busiest_row"), ("onset row", "onset_row")]:
-        for k in range(-1, 5):
+        for k in range(-1, 4):
             cells = []
             for setup in SETUP_SWEEP:
                 hit = total = 0
@@ -560,22 +586,30 @@ def report(peaks: list[Peak], tick_stats: dict, geoms: dict[str, ClipGeom] | Non
             w(f"| {ref_name} {k:+d} | " + " | ".join(cells) + " |")
     w("")
 
-    # ---- spot checks
+
+def spot_checks(w, peaks: list[Peak], geoms: dict[str, ClipGeom], vod: bool) -> None:
+    placed_dash = [p for p in peaks if p.peak_rank == 1 and p.chosen_clip in geoms]
     w("### Spot checks\n")
-    w("Dashboard spikes whose chosen clip misses the punchline (lag 5s, setup 0s), then a few hits. "
-      "The VOD link opens 20s before the estimated trigger, so you can compare it with the clip.\n")
-    misses = [p for p in placed_dash if not covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
-    hits = [p for p in placed_dash if covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
-    for label, sample in (("miss", misses[:12]), ("hit", hits[:6])):
-        for p in sample:
-            g = geoms[p.chosen_clip]
-            vod_t = max(0, int((p.trigger_end(DEFAULT_LAG) - g.video_start).total_seconds()) - 20)
-            into = (p.trigger_end(DEFAULT_LAG) - g.start).total_seconds()
-            w(f"- {label}: {p.day} {p.emote} (trigger {into:+.0f}s into clip) "
-              f"clip https://clips.twitch.tv/{p.chosen_clip} · "
-              f"VOD https://www.twitch.tv/videos/{g.video_id}?t={vod_t // 3600}h{vod_t % 3600 // 60}m{vod_t % 60}s")
+    if vod:
+        w("Chosen clips that miss the punchline, then a few hits. The VOD link opens 20s before the estimated trigger.\n")
+        misses = [p for p in placed_dash if not covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
+        hits = [p for p in placed_dash if covers(geoms[p.chosen_clip], p, DEFAULT_LAG, 0)]
+        for label, sample in (("miss", misses[:12]), ("hit", hits[:6])):
+            for p in sample:
+                g = geoms[p.chosen_clip]
+                vod_t = max(0, int((p.trigger_end(DEFAULT_LAG) - g.video_start).total_seconds()) - 20)
+                into = (p.trigger_end(DEFAULT_LAG) - g.start).total_seconds()
+                w(f"- {label}: {p.day} {p.emote} (trigger {into:+.0f}s into clip) "
+                  f"clip https://clips.twitch.tv/{p.chosen_clip} · "
+                  f"VOD https://www.twitch.tv/videos/{g.video_id}?t={vod_t // 3600}h{vod_t % 3600 // 60}m{vod_t % 60}s")
+    else:
+        w("The latest dashboard spikes. Watch each clip and note where the moment chat reacted to lands; "
+          "under model A the estimate says it ends about this many seconds in.\n")
+        for p in sorted(placed_dash, key=lambda p: p.busiest_row, reverse=True)[:16]:
+            into = (p.trigger_end(DEFAULT_LAG) - geoms[p.chosen_clip].start).total_seconds()
+            w(f"- {p.day} {p.emote}: trigger ends ~{into:.0f}s into https://clips.twitch.tv/{p.chosen_clip} "
+              f"(reaction ramp {(p.busiest_row - p.onset_row).total_seconds():.0f}s)")
     w("")
-    return "\n".join(out)
 
 
 def write_csv(peaks: list[Peak], geoms: dict[str, ClipGeom] | None, path: Path) -> None:
