@@ -5,4 +5,4 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 WORKDIR /app
 COPY analysis/clip_coverage.py .
 RUN uv run --script clip_coverage.py --help > /dev/null
-CMD ["sh", "-c", "uv run --script clip_coverage.py --days ${COVERAGE_DAYS:-45} --out /tmp/out; echo CLIP_COVERAGE_DONE; sleep infinity"]
+CMD ["sh", "-c", "uv run --script clip_coverage.py --days ${COVERAGE_DAYS:-400} --out /tmp/out; echo CLIP_COVERAGE_DONE; sleep infinity"]

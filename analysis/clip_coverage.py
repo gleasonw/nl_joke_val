@@ -374,6 +374,13 @@ def twitch_geometry(clip_ids: set[str], client_id: str, client_secret: str) -> t
         stats["found"] = len(clips)
         video_ids = sorted({c["video_id"] for c in clips if c.get("video_id")})
         videos = {v["id"]: v for v in get("videos", video_ids)} if video_ids else {}
+        stats["with_video_id"] = sum(1 for c in clips if c.get("video_id"))
+        stats["with_raw_vod_offset"] = sum(1 for c in clips if c.get("vod_offset") is not None)
+        stats["videos_found"] = f"{len(videos)}/{len(video_ids)}"
+        for c in sorted(clips, key=lambda c: c["created_at"])[-2:]:
+            sample = {k: c.get(k) for k in ("id", "video_id", "vod_offset", "created_at", "duration", "creator_name")}
+            print(f"sample clip: {sample}", file=sys.stderr)
+        print(f"twitch stats: {stats}", file=sys.stderr)
 
     geoms: dict[str, ClipGeom] = {}
     for c in clips:
