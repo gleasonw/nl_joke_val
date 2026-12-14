@@ -47,7 +47,7 @@ export function Chart({
           click: function (e) {
             navigate({
               to: "/",
-              search: { ...currentState, clickedUnixSeconds: e.point.x / 1000 },
+              search: { ...currentState, clickedUnixSeconds: e.point.x / 1000, clipId: undefined },
             });
           },
         },

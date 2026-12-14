@@ -11,6 +11,9 @@ import { paths } from "./schema";
 export type DashboardURLState = {
   seriesParams?: SeriesParams;
   clickedUnixSeconds?: number;
+  // set when a specific clip was picked (a spike card), so the player shows
+  // that clip instead of looking one up near clickedUnixSeconds
+  clipId?: string;
   series?: number[];
   from?: string;
   focusedEmote?: number;
@@ -31,6 +34,7 @@ const seriesParamsSchema = z.object({
 export const dashboardURLStateSchema: z.ZodType<DashboardURLState> = z.object({
   seriesParams: seriesParamsSchema.optional(),
   clickedUnixSeconds: z.number().optional(),
+  clipId: z.string().optional(),
   series: z.array(z.coerce.number()).optional(),
   from: z.string().optional(),
   focusedEmote: z.coerce.number().optional(),

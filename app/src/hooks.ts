@@ -403,6 +403,7 @@ export function useTimeSeriesOptions(args: HighchartsInputs) {
                 search: {
                   ...currentState,
                   clickedUnixSeconds: new Date().getTime(),
+                  clipId: undefined,
                 },
               });
             }

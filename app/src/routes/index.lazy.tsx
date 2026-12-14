@@ -273,7 +273,7 @@ function PreviousStreamButton() {
   return (
     <Link
       to="/"
-      search={(prev: DashboardURLState) => ({ ...prev, from: previous, clickedUnixSeconds: undefined })}
+      search={(prev: DashboardURLState) => ({ ...prev, from: previous, clickedUnixSeconds: undefined, clipId: undefined })}
       aria-label="Previous stream"
       className="flex h-10 w-10 items-center justify-center rounded-lg border border-border hover:bg-secondary"
     >
@@ -291,7 +291,7 @@ function NextStreamButton() {
   return (
     <Link
       to="/"
-      search={(prev: DashboardURLState) => ({ ...prev, from: next, clickedUnixSeconds: undefined })}
+      search={(prev: DashboardURLState) => ({ ...prev, from: next, clickedUnixSeconds: undefined, clipId: undefined })}
       aria-label="Next stream"
       className="flex h-10 w-10 items-center justify-center rounded-lg border border-border hover:bg-secondary"
     >
@@ -389,6 +389,7 @@ function StackedChart({
         search: (prev: DashboardURLState) => ({
           ...prev,
           clickedUnixSeconds: x / 1000,
+          clipId: undefined,
         }),
       });
 
@@ -528,7 +529,7 @@ function RightNow({ topEmotes, isLive }: { topEmotes: EmoteSum[]; isLive: boolea
 }
 
 function NowPlaying() {
-  const { clickedUnixSeconds } = useDashboardState();
+  const { clickedUnixSeconds, clipId } = useDashboardState();
   if (!clickedUnixSeconds) {
     return null;
   }
@@ -537,11 +538,11 @@ function NowPlaying() {
       <div className="flex items-center gap-3">
         <h2 className="text-lg font-bold">Now playing</h2>
         <span className="text-[13px] text-muted-foreground">
-          nearest clip to {formatClock(new Date(clickedUnixSeconds * 1000))}
+          {clipId ? "spike at" : "nearest clip to"} {formatClock(new Date(clickedUnixSeconds * 1000))}
         </span>
         <Link
           to="/"
-          search={(prev: DashboardURLState) => ({ ...prev, clickedUnixSeconds: undefined })}
+          search={(prev: DashboardURLState) => ({ ...prev, clickedUnixSeconds: undefined, clipId: undefined })}
           aria-label="Close player"
           className="ml-auto flex h-10 w-10 items-center justify-center rounded-lg hover:bg-secondary"
         >
@@ -581,6 +582,7 @@ function SpikeFeed({ spikes, isLoading }: { spikes: Spike[]; isLoading: boolean 
               search={(prev: DashboardURLState) => ({
                 ...prev,
                 clickedUnixSeconds: new Date(s.clip.time).getTime() / 1000,
+                clipId: s.clip.clip_id,
               })}
               className="flex flex-col overflow-hidden rounded-xl border border-border bg-card hover:border-muted-foreground"
               title={clipScoreExplanation}

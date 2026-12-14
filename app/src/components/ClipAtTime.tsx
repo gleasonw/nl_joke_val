@@ -5,7 +5,7 @@ import { TwitchClip } from "./TwitchClip";
 import { Route } from "../routes/index.lazy";
 
 export function ClipAtTime() {
-  const { clickedUnixSeconds } = Route.useSearch();
+  const { clickedUnixSeconds, clipId } = Route.useSearch();
 
   const { data: clip } = useQuery({
     queryFn: () =>
@@ -16,7 +16,13 @@ export function ClipAtTime() {
       }),
     queryKey: ["clip", clickedUnixSeconds],
     refetchInterval: 1000 * 30,
+    enabled: !clipId,
   });
+
+  // a spike card names its clip; play it rather than a clip made 10-20s later
+  if (clipId) {
+    return <TwitchClip clip_id={clipId} />;
+  }
 
   if (!clip || !clickedUnixSeconds) {
     return (
