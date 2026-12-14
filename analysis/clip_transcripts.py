@@ -6,6 +6,8 @@
 #   "numpy>=1.26",
 #   "yt-dlp>=2024.10",
 #   "faster-whisper>=1.0",
+#   # faster-whisper's decode_audio passes metadata_errors, which PyAV 15 removed
+#   "av>=11,<15",
 # ]
 # ///
 """Transcripts around each dashboard spike, to check by reading whether the
