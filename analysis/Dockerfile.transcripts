@@ -3,6 +3,7 @@
 # model). Build with the repository root as context. Results are served on
 # port 8080 (private network) from /tmp/out while and after it runs.
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY analysis/clip_coverage.py analysis/clip_transcripts.py ./
 RUN uv run --script clip_transcripts.py --help > /dev/null

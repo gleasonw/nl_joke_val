@@ -6,8 +6,6 @@
 #   "numpy>=1.26",
 #   "yt-dlp>=2024.10",
 #   "faster-whisper>=1.0",
-#   # faster-whisper's decode_audio passes metadata_errors, which PyAV 15 removed
-#   "av>=11,<15",
 # ]
 # ///
 """Transcripts around each dashboard spike, to check by reading whether the
@@ -37,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -84,9 +83,13 @@ def download(clip_id: str, folder: Path) -> Path | None:
 
 
 def load_audio(path: Path) -> np.ndarray:
-    from faster_whisper import decode_audio
-
-    return decode_audio(str(path), sampling_rate=SR)
+    """Mono float32 at SR, via the ffmpeg CLI (faster-whisper's own decoder
+    breaks with current PyAV releases)."""
+    raw = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
+        check=True, capture_output=True,
+    ).stdout
+    return np.frombuffer(raw, dtype=np.float32).copy()
 
 
 def decimate(audio: np.ndarray) -> np.ndarray:
